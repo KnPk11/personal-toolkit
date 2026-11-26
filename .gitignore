@@ -1,0 +1,33 @@
+# OS / Editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Compiled binaries (never commit compiled AHK/helper executables)
+*.exe
+*.dll
+
+# Secrets, environment & personal configs
+*.env
+*.secret
+*.ini
+secrets/
+trusted-ips.json
+channels.yaml
+channels.json
+*.log
+
+# Python cache & test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+
+# Backup manifests & local test data
+manifest.json
+_REVIEW_OUT/
+.junk_quarantine/
