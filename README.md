@@ -7,12 +7,19 @@ A curated collection of practical Windows, storage, media archival, and system a
 ```text
 personal-toolkit/
 ├── README.md
+├── backup-and-drift/
+│   └── cleanup_check.py            # Archive vs live drive survivor triage tool
 └── windows-admin/
     ├── Copy-ShortcutTargets.ps1    # Collect target files from Windows shortcuts (.lnk)
     └── Repair-Shortcuts.ps1        # 3-tier broken Windows shortcut (.lnk) repair utility
 ```
 
 ## Available Tools
+
+### Backup & Storage Triage (`backup-and-drift/`)
+
+* **[`cleanup_check.py`](backup-and-drift/cleanup_check.py)** *(v1.0)*: Compares an archive or trash folder against a live directory using a size-first, lazy-MD5 strategy to isolate genuinely unique ("survivor") files before permanent deletion.
+  * **Typical Use Case (Post-Reorganisation Safety Net):** When syncing large drives after major folder reorganisations (for example, using **FreeFileSync** with versioning enabled so deleted/moved files go to a timestamped archive folder), the archive typically mixes safe-to-delete duplicates (files that were simply moved or renamed on the live drive) with files that were accidentally deleted. Running `cleanup_check.py` before purging the timestamped archive separates those true survivors into a review directory while leaving verified duplicates behind for safe deletion.
 
 ### Windows Administration (`windows-admin/`)
 
