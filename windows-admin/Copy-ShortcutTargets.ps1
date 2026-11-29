@@ -1,24 +1,18 @@
-# Script to collect files pointed to by shortcuts and copy them to a single folder
+# Script to replace shortcuts with their target files in their current directories
 
-Write-Host "--- Shortcut Media Collector ---" -ForegroundColor Cyan
+Write-Host "--- Shortcut Media Replacer ---" -ForegroundColor Cyan
 
 # 1. Ask for input folder (Shortcuts)
-$shortcutPath = Read-Host "Enter the path to the folder containing SHORTCUTS (without quotes)"
+$shortcutPath = Read-Host "Enter the path to the folder containing SHORTCUTS"
+$shortcutPath = $shortcutPath.Trim('"').Trim("'")
+
 if (-not (Test-Path $shortcutPath)) {
     Write-Error "Source path does not exist."
     pause
     exit
 }
 
-# 2. Ask for output folder (Destination)
-$destPath = Read-Host "Enter the path where you want to COPY the images to (without quotes)"
-if (-not (Test-Path $destPath)) {
-    # Create directory if it doesn't exist
-    New-Item -ItemType Directory -Force -Path $destPath | Out-Null
-    Write-Host "Created new folder: $destPath" -ForegroundColor Gray
-}
-
-Write-Host "`nCollecting files..." -ForegroundColor Green
+Write-Host "`nProcessing files..." -ForegroundColor Green
 
 # Get all shortcuts
 $shortcuts = Get-ChildItem -Path $shortcutPath -Filter *.lnk -Recurse
@@ -30,16 +24,17 @@ foreach ($shortcut in $shortcuts) {
     try {
         $shortcutObject = $shell.CreateShortcut($shortcut.FullName)
         $targetPath = $shortcutObject.TargetPath
+        
+        # Unique feature: Set destination to the directory of the current shortcut
+        $destPath = $shortcut.DirectoryName 
 
         # Check if the file the shortcut points to actually exists
-        if (Test-Path $targetPath) {
+        if ($targetPath -and (Test-Path $targetPath)) {
             
             $fileItem = Get-Item $targetPath
             $destinationFile = Join-Path $destPath $fileItem.Name
 
             # --- DUPLICATE HANDLING ---
-            # If a file with this name already exists in the destination, rename the copy
-            # e.g. "photo.png" becomes "photo (1).png"
             if (Test-Path $destinationFile) {
                 $baseName = $fileItem.BaseName
                 $extension = $fileItem.Extension
@@ -56,7 +51,7 @@ foreach ($shortcut in $shortcuts) {
 
             # Copy the file
             Copy-Item -Path $targetPath -Destination $destinationFile
-            Write-Host -ForegroundColor Cyan "[Copied] $($fileItem.Name)"
+            Write-Host -ForegroundColor Cyan "[Copied] $($fileItem.Name) to $destPath"
             $count++
 
         } else {
@@ -74,7 +69,6 @@ Write-Host "Successfully copied: $count files" -ForegroundColor Green
 if ($errors -gt 0) {
     Write-Host "Broken links skipped: $errors" -ForegroundColor Red
 }
-Write-Host "Files are located in: $destPath"
 Write-Host "Press 'q' to close..."
 do {
     $key = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
