@@ -12,25 +12,36 @@ personal-toolkit/
 ├── web-and-media-archival/
 │   └── combine_html.py             # Offline HTML & asset bundler / page stitcher
 └── windows-admin/
-    ├── Copy-ShortcutTargets.ps1    # Materialise Windows shortcuts (.lnk) into target copies in-place
-    └── Repair-Shortcuts.ps1        # 3-tier broken Windows shortcut (.lnk) repair utility
+    └── Shortcut-Manager.ps1        # Unified audit / repair / export tool for shortcut collections
 ```
 
 ## Available Tools
 
+| Script | Current | Last Tested | Notes |
+| :--- | :--- | :--- | :--- |
+| [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.0` | `v1.0` ([`5808abc`](https://github.com/KnPk11/personal-toolkit/commit/5808abc)) | Tested |
+| [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.0` | `v1.0` ([`841760b`](https://github.com/KnPk11/personal-toolkit/commit/841760b)) | Tested |
+| [`Shortcut-Manager.ps1`](windows-admin/Shortcut-Manager.ps1) | `v1.0` | *New — to be tested* | Supersedes [`Repair-Shortcuts.ps1` v1.0 & `Copy-ShortcutTargets.ps1` v1.1](https://github.com/KnPk11/personal-toolkit/tree/7d74017/windows-admin) (`7d74017`) |
+
 ### Backup & Storage Triage (`backup-and-drift/`)
 
-* **[`cleanup_check.py`](backup-and-drift/cleanup_check.py)** *(v1.0)*: Compares an archive or trash folder against a live directory using a size-first, lazy-MD5 strategy to isolate genuinely unique ("survivor") files before permanent deletion.
+* **[`cleanup_check.py`](backup-and-drift/cleanup_check.py)** *(v1.0 — tested)*: Compares an archive or trash folder against a live directory using a size-first, lazy-MD5 strategy to isolate genuinely unique ("survivor") files before permanent deletion.
   * **Typical Use Case (Post-Reorganisation Safety Net):** When syncing large drives after major folder reorganisations (for example, using **FreeFileSync** with versioning enabled so deleted/moved files go to a timestamped archive folder), the archive typically mixes safe-to-delete duplicates (files that were simply moved or renamed on the live drive) with files that were accidentally deleted. Running `cleanup_check.py` before purging the timestamped archive separates those true survivors into a review directory while leaving verified duplicates behind for safe deletion.
 
 ### Web & Media Archival (`web-and-media-archival/`)
 
-* **[`combine_html.py`](web-and-media-archival/combine_html.py)** *(v1.0)*: Converts saved `"Webpage, Complete"` dumps (`_files` / `_data`) into self-contained standalone HTML files and stitches multi-page local HTML websites into a single portable document, inlining local CSS and base64-encoded images while filtering out embedded iframe targets.
+* **[`combine_html.py`](web-and-media-archival/combine_html.py)** *(v1.0 — tested)*: Converts saved `"Webpage, Complete"` dumps (`_files` / `_data`) into self-contained standalone HTML files and stitches multi-page local HTML websites into a single portable document, inlining local CSS and base64-encoded images while filtering out embedded iframe targets.
 
 ### Windows Administration (`windows-admin/`)
 
-* **[`Copy-ShortcutTargets.ps1`](windows-admin/Copy-ShortcutTargets.ps1)** *(v1.1)*: Recursively scans a directory tree of Windows shortcuts (`.lnk`) and copies each target file directly alongside its shortcut in-place (preserving folder structure), with quote-trimmed input and automatic duplicate filename numbering.
-* **[`Repair-Shortcuts.ps1`](windows-admin/Repair-Shortcuts.ps1)** *(v1.0)*: Scans a directory tree of Windows shortcuts (`.lnk`), locates moved or renamed target files using a 3-tier matching strategy, updates the shortcut target, and renames the `.lnk` file to match:
-  1. **Tier 1 (Exact Match):** Searches target directories for an identical filename.
-  2. **Tier 2 (Loose / Normalised Match):** Strips punctuation and spaces (e.g., matching `File 01.jpg` to `File (01).jpg`).
-  3. **Tier 3 (Timestamp Fuzzy Match):** Matches files sharing a `YYYY-MM-DD HH-MM-SS.mmm` timestamp prefix.
+* **[`Shortcut-Manager.ps1`](windows-admin/Shortcut-Manager.ps1)** *(v1.0 — new, to be tested)*: Unified PowerShell CLI combining and superseding `Repair-Shortcuts.ps1` and `Copy-ShortcutTargets.ps1` (last tested standalone versions preserved at [`7d74017`](https://github.com/KnPk11/personal-toolkit/tree/7d74017/windows-admin)). Supports `-WhatIf` dry runs for `repair` and `export`, and falls back to interactive prompts if parameters are omitted:
+  * **`audit`**: Read-only scan reporting healthy, broken, folder, and empty shortcuts.
+  * **`repair`**: Re-points broken `.lnk` targets using an up-front $O(N + M)$ hashtable index across three tiers (**Exact filename** → **Punctuation-normalised basename + extension** → **`YYYY-MM-DD HH-MM-SS.mmm` timestamp prefix**) and renames the `.lnk` file to match.
+  * **`export`**: Copies healthy shortcut targets either alongside each shortcut (`-InPlace`) or into a single directory (`-Destination <path>`), with collision-safe ` (1)` numbering.
+
+  ```powershell
+  .\Shortcut-Manager.ps1 audit  -ShortcutPath "D:\Albums"
+  .\Shortcut-Manager.ps1 repair -ShortcutPath "D:\Albums" -SearchPath "D:\Photos" -WhatIf
+  .\Shortcut-Manager.ps1 export -ShortcutPath "D:\Albums" -InPlace
+  .\Shortcut-Manager.ps1 export -ShortcutPath "D:\Albums" -Destination "E:\Export"
+  ```
