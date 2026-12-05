@@ -19,13 +19,13 @@ personal-toolkit/
 
 | Script | Current | Last Tested | Notes |
 | :--- | :--- | :--- | :--- |
-| [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.0` | `v1.0` ([`5808abc`](https://github.com/KnPk11/personal-toolkit/commit/5808abc)) | Tested |
+| [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.1` | `v1.1` | Tested (interactive prompts & review-folder guard) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.0` | `v1.0` ([`841760b`](https://github.com/KnPk11/personal-toolkit/commit/841760b)) | Tested |
 | [`Shortcut-Manager.ps1`](windows-admin/Shortcut-Manager.ps1) | `v1.0` | *New — to be tested* | Supersedes [`Repair-Shortcuts.ps1` v1.0 & `Copy-ShortcutTargets.ps1` v1.1](https://github.com/KnPk11/personal-toolkit/tree/7d74017/windows-admin) (`7d74017`) |
 
 ### Backup & Storage Triage (`backup-and-drift/`)
 
-* **[`cleanup_check.py`](backup-and-drift/cleanup_check.py)** *(v1.0 — tested)*: Compares an archive or trash folder against a live directory using a size-first, lazy-MD5 strategy to isolate genuinely unique ("survivor") files before permanent deletion.
+* **[`cleanup_check.py`](backup-and-drift/cleanup_check.py)** *(v1.1 — tested)*: Compares an archive or trash folder against a live directory using a size-first, lazy-MD5 strategy to isolate genuinely unique ("survivor") files before permanent deletion. Interactive path prompts validate inputs and skip the review folder if nested inside the archive.
   * **Typical Use Case (Post-Reorganisation Safety Net):** When syncing large drives after major folder reorganisations (for example, using **FreeFileSync** with versioning enabled so deleted/moved files go to a timestamped archive folder), the archive typically mixes safe-to-delete duplicates (files that were simply moved or renamed on the live drive) with files that were accidentally deleted. Running `cleanup_check.py` before purging the timestamped archive separates those true survivors into a review directory while leaving verified duplicates behind for safe deletion.
 
 ### Web & Media Archival (`web-and-media-archival/`)
