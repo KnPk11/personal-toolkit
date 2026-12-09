@@ -24,7 +24,7 @@ personal-toolkit/
 | :--- | :--- | :--- | :--- |
 | [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.1` | `v1.1` | Tested (interactive prompts & review-folder guard) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
-| [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.0` | `v1.0` ([`841760b`](https://github.com/KnPk11/personal-toolkit/commit/841760b)) | Tested |
+| [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.1` | `v1.1` | Tested (deduplication, external CSS links, title-less fragment skip) |
 | [`Shortcut-Manager.ps1`](windows-admin/Shortcut-Manager.ps1) | `v1.0` | *New — to be tested* | Supersedes [`Repair-Shortcuts.ps1` v1.0 & `Copy-ShortcutTargets.ps1` v1.1](https://github.com/KnPk11/personal-toolkit/tree/7d74017/windows-admin) (`7d74017`) |
 
 ### Backup & Storage Triage (`backup-and-drift/`)
@@ -44,7 +44,7 @@ personal-toolkit/
 
 ### Web & Media Archival (`web-and-media-archival/`)
 
-* **[`combine_html.py`](web-and-media-archival/combine_html.py)** *(v1.0 — tested)*: Converts saved `"Webpage, Complete"` dumps (`_files` / `_data`) into self-contained standalone HTML files and stitches multi-page local HTML websites into a single portable document, inlining local CSS and base64-encoded images while filtering out embedded iframe targets.
+* **[`combine_html.py`](web-and-media-archival/combine_html.py)** *(v1.1 — tested)*: Converts saved `"Webpage, Complete"` dumps (`_files`, `_data`, or `" files"`) into self-contained standalone HTML files and stitches multi-page local HTML websites into a single portable document—inlining local CSS and base64-encoded images while preserving external stylesheet links, filtering out embedded iframe targets and title-less fragments, and deduplicating near-identical pages.
 
 ### Windows Administration (`windows-admin/`)
 
