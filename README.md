@@ -15,6 +15,7 @@ personal-toolkit/
 ├── web-and-media-archival/
 │   └── combine_html.py             # Offline HTML & asset bundler / page stitcher
 └── windows-admin/
+    ├── Secure-SMBAccess.ps1        # Windows Firewall Port 445 audit & IP-allowlist toggle
     └── Shortcut-Manager.ps1        # Unified audit / repair / export tool for shortcut collections
 ```
 
@@ -25,6 +26,7 @@ personal-toolkit/
 | [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.1` | `v1.1` | Tested (interactive prompts & review-folder guard) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.1` | `v1.1` | Tested (deduplication, external CSS links, title-less fragment skip) |
+| [`Secure-SMBAccess.ps1`](windows-admin/Secure-SMBAccess.ps1) | `v1.0` | `v1.0` | Tested (Port 445 audit & IP-allowlist toggle) |
 | [`Shortcut-Manager.ps1`](windows-admin/Shortcut-Manager.ps1) | `v1.0` | *New — to be tested* | Supersedes [`Repair-Shortcuts.ps1` v1.0 & `Copy-ShortcutTargets.ps1` v1.1](https://github.com/KnPk11/personal-toolkit/tree/7d74017/windows-admin) (`7d74017`) |
 
 ### Backup & Storage Triage (`backup-and-drift/`)
@@ -48,6 +50,7 @@ personal-toolkit/
 
 ### Windows Administration (`windows-admin/`)
 
+* **[`Secure-SMBAccess.ps1`](windows-admin/Secure-SMBAccess.ps1)** *(v1.0 — tested)*: Elevated PowerShell utility that audits active Windows Firewall rules exposing TCP port 445 (SMB) and toggles between **SECURE Mode** (disabling open SMB rules and enforcing a custom trusted-IP allowlist across all profiles) and **STANDARD Mode** (restoring default Windows File and Printer Sharing).
 * **[`Shortcut-Manager.ps1`](windows-admin/Shortcut-Manager.ps1)** *(v1.0 — new, to be tested)*: Unified PowerShell CLI combining and superseding `Repair-Shortcuts.ps1` and `Copy-ShortcutTargets.ps1` (last tested standalone versions preserved at [`7d74017`](https://github.com/KnPk11/personal-toolkit/tree/7d74017/windows-admin)). Supports `-WhatIf` dry runs for `repair` and `export`, and falls back to interactive prompts if parameters are omitted:
   * **`audit`**: Read-only scan reporting healthy, broken, folder, and empty shortcuts.
   * **`repair`**: Re-points broken `.lnk` targets using an up-front $O(N + M)$ hashtable index across three tiers (**Exact filename** → **Punctuation-normalised basename + extension** → **`YYYY-MM-DD HH-MM-SS.mmm` timestamp prefix**) and renames the `.lnk` file to match.
