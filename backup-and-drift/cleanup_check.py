@@ -1,16 +1,18 @@
 """
-FILE RECOVERY & ARCHIVE CLEANUP TOOL (The "Survivor" Strategy)
+AUTO-SORTING ARCHIVE CLEANUP TOOL (v1.3 — The "Survivor" Strategy)
 
 Purpose:
-    To safely separate "Lost/Unique" files from "Redundant/Duplicate" files
-    when comparing an Archive/Backup folder against a Live/Main drive.
+    To safely separate unique and modified files from redundant duplicates
+    when comparing a Trash/Archive folder against a Live/Main drive.
 
 The Logic ("Survivor Strategy"):
-    1. Prompt for the Live, Trash/Archive, and Review directory paths.
-    2. Index the Live directory by file size first ("Size-First, Lazy-Hash").
+    1. Prompt for the Live and Trash/Archive directory paths.
+    2. Index the Live directory by file size and filename ("Size-First, Lazy-Hash").
     3. Only calculate MD5 hashes when an Archive file matches a Live file's size.
-    4. Leave verified duplicates in the Archive (safe to delete later) and move
-       unique "Survivors" into the Review folder, preserving folder structure.
+    4. Leave verified duplicates in place (safe to delete later), and auto-sort
+       remaining files into <Archive>/_REVIEW_OUT/:
+         - Unique_Survivors/  (brand-new files not present in Live)
+         - Updated_Versions/  (same filename as a Live file, different content)
 """
 
 import os
@@ -22,94 +24,93 @@ from collections import defaultdict
 # --- HELPER FUNCTIONS ---
 
 def clean_input_path(prompt):
-    """
-    Prompts the user for a path and strips quotes/whitespace.
-    """
     path = input(prompt).strip().strip('"').strip("'")
     return os.path.normpath(path)
 
-def is_ignored(filename):
-    """Checks if a file should be skipped based on exclusion lists."""
-    excluded_filenames = {'thumbs.db', '.ds_store'}
+def is_ignored(filename, review_dirname):
+    """Checks if a file or the review folder itself should be skipped."""
+    excluded_filenames = {'thumbs.db', '.ds_store', 'desktop.ini', review_dirname}
     excluded_extensions = {'.lnk'}
     
     if filename.lower() in excluded_filenames: return True
     _, ext = os.path.splitext(filename)
-    if ext.lower() in excluded_extensions: return True
-    return False
+    return ext.lower() in excluded_extensions
 
 def get_file_hash(filepath, block_size=65536):
-    """Calculates MD5 hash efficiently in blocks to save RAM."""
     hasher = hashlib.md5()
     try:
         with open(filepath, 'rb') as f:
-            buf = f.read(block_size)
-            while len(buf) > 0:
-                hasher.update(buf)
-                buf = f.read(block_size)
+            for chunk in iter(lambda: f.read(block_size), b""):
+                hasher.update(chunk)
         return hasher.hexdigest()
     except (PermissionError, OSError):
         return None
 
-def scan_sizes(directory):
-    """Indexes file sizes to avoid unnecessary hashing."""
+def scan_live_data(directory):
     print(f"\n--- Indexing Live Data: {directory} ---")
     size_map = defaultdict(list)
+    name_map = defaultdict(list)
     file_count = 0
     
-    for root, dirs, files in os.walk(directory):
+    for root, _, files in os.walk(directory):
         for file in files:
-            if is_ignored(file): continue
+            if is_ignored(file, "_REVIEW_OUT"): continue
             path = os.path.join(root, file)
             try:
                 size = os.path.getsize(path)
                 size_map[size].append(path)
+                name_map[file.lower()].append(path)
                 file_count += 1
             except OSError: continue
-            if file_count % 10000 == 0:
+            if file_count % 5000 == 0:
                 print(f"\rIndexed {file_count} files...", end="")
                 
     print(f"\nDone. Indexed {file_count} active files.")
-    return size_map
+    return size_map, name_map
+
+def cleanup_empty_dirs(path):
+    for root, dirs, files in os.walk(path, topdown=False):
+        for name in dirs:
+            dir_path = os.path.join(root, name)
+            if not os.listdir(dir_path):
+                os.rmdir(dir_path)
 
 # --- MAIN EXECUTION ---
 
 def main():
-    print("=== FILE RECOVERY & ARCHIVE CLEANUP TOOL ===")
-    print("This script finds unique files in your Archive and moves them to a Review folder.\n")
-
-    # 1. Interactive Path Selection
-    main_dir = clean_input_path("1. Enter path to current LIVE data to compare against: ")
-    deleted_dir = clean_input_path("2. Enter path to TRASH data (The folder to check for lost files): ")
-    review_dir = clean_input_path("3. Enter path to REVIEW folder (Where unique 'Survivors' will be moved): ")
+    print("=== AUTO-SORTING CLEANUP TOOL v1.3 ===")
+    
+    main_dir = clean_input_path("1. Enter path to current LIVE data: ")
+    deleted_dir = clean_input_path("2. Enter path to TRASH/ARCHIVE data: ")
 
     if not all([os.path.isdir(main_dir), os.path.isdir(deleted_dir)]):
-        print("\n[ERROR] One or more paths are invalid. Please check your folders and try again.")
-        input("Press Enter to exit...")
+        print("\n[ERROR] Invalid paths. Please check and try again.")
         return
 
-    if not os.path.exists(review_dir):
-        os.makedirs(review_dir)
+    # Setup internal output structure
+    review_base = os.path.join(deleted_dir, "_REVIEW_OUT")
+    unique_out = os.path.join(review_base, "Unique_Survivors")
+    updated_out = os.path.join(review_base, "Updated_Versions")
+
+    for p in [unique_out, updated_out]:
+        os.makedirs(p, exist_ok=True)
 
     # 2. Build the Index
-    main_size_map = scan_sizes(main_dir)
+    main_size_map, main_name_map = scan_live_data(main_dir)
     main_hash_cache = {}
     
-    moved_count = 0
-    duplicate_count = 0
-    ignored_count = 0
+    stats = {"moved": 0, "updated": 0, "dupes": 0, "ignored": 0}
     
     print(f"\n--- Processing Archive: {deleted_dir} ---")
 
-    # 3. The "Survivor" Logic
     for root, dirs, files in os.walk(deleted_dir):
-        # Skip the review directory if it's inside the deleted directory
-        if os.path.commonpath([root, review_dir]) == review_dir:
+        # Prevent the script from scanning its own output folder
+        if "_REVIEW_OUT" in root:
             continue
 
         for file in files:
-            if is_ignored(file):
-                ignored_count += 1
+            if is_ignored(file, "_REVIEW_OUT"):
+                stats["ignored"] += 1
                 continue
 
             archive_path = os.path.join(root, file)
@@ -117,29 +118,25 @@ def main():
                 archive_size = os.path.getsize(archive_path)
             except OSError: continue
 
-            is_unique = False
-            potential_matches = main_size_map.get(archive_size)
-
-            if not potential_matches:
-                is_unique = True
-            else:
+            is_unique = True
+            potential_matches = main_size_map.get(archive_size, [])
+            
+            if potential_matches:
                 archive_hash = get_file_hash(archive_path)
-                found_match = False
                 for main_path in potential_matches:
                     m_hash = main_hash_cache.get(main_path) or get_file_hash(main_path)
                     main_hash_cache[main_path] = m_hash
-                    
                     if archive_hash == m_hash:
-                        found_match = True
-                        break 
-                if not found_match:
-                    is_unique = True
+                        is_unique = False
+                        break
 
-            # 4. Move Survivors
             if is_unique:
-                rel_path = os.path.relpath(archive_path, deleted_dir)
-                destination = os.path.join(review_dir, rel_path)
+                # Check if it's a "Suspected Update" (Filename match, hash mismatch)
+                is_modified = file.lower() in main_name_map
+                target_root = updated_out if is_modified else unique_out
                 
+                rel_path = os.path.relpath(archive_path, deleted_dir)
+                destination = os.path.join(target_root, rel_path)
                 os.makedirs(os.path.dirname(destination), exist_ok=True)
 
                 if os.path.exists(destination):
@@ -148,21 +145,28 @@ def main():
 
                 try:
                     shutil.move(archive_path, destination)
-                    moved_count += 1
-                    print(f"[SAVED] {rel_path}")
+                    if is_modified:
+                        stats["updated"] += 1
+                        print(f"[UPDATED] {rel_path}")
+                    else:
+                        stats["moved"] += 1
+                        print(f"[NEW]     {rel_path}")
                 except Exception as e:
                     print(f"Error moving {file}: {e}")
             else:
-                duplicate_count += 1
+                stats["dupes"] += 1
 
-    # 5. Summary Report
-    print(f"\n" + "="*30)
+    # Final Polish
+    cleanup_empty_dirs(review_base)
+
+    print(f"\n" + "="*40)
     print(f"CLEANUP SUMMARY")
-    print(f"Ignored/Junk: {ignored_count}")
-    print(f"Duplicates:   {duplicate_count} (Safe to delete)")
-    print(f"Survivors:    {moved_count} (Moved to Review)")
-    print("="*30)
-    
+    print(f"Location:      {review_base}")
+    print(f"Duplicates:    {stats['dupes']} (Left in place)")
+    print(f"New Files:     {stats['moved']} -> /Unique_Survivors")
+    print(f"Updated Files: {stats['updated']} -> /Updated_Versions")
+    print(f"Ignored Junk:  {stats['ignored']}")
+    print("="*40)
     input("\nTask complete. Press Enter to exit...")
 
 if __name__ == "__main__":

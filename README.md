@@ -23,7 +23,7 @@ personal-toolkit/
 
 | Script | Current | Last Tested | Notes |
 | :--- | :--- | :--- | :--- |
-| [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.1` | `v1.1` | Tested (interactive prompts & review-folder guard) |
+| [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.3` | `v1.3` | Tested (auto-sorting `_REVIEW_OUT` into `Unique_Survivors` & `Updated_Versions`) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.1` | `v1.1` | Tested (deduplication, external CSS links, title-less fragment skip) |
 | [`Secure-SMBAccess.ps1`](windows-admin/Secure-SMBAccess.ps1) | `v1.0` | `v1.0` | Tested (Port 445 audit & IP-allowlist toggle) |
@@ -31,7 +31,7 @@ personal-toolkit/
 
 ### Backup & Storage Triage (`backup-and-drift/`)
 
-* **[`cleanup_check.py`](backup-and-drift/cleanup_check.py)** *(v1.1 — tested)*: Compares an archive or trash folder against a live directory using a size-first, lazy-MD5 strategy to isolate genuinely unique ("survivor") files before permanent deletion. Interactive path prompts validate inputs and skip the review folder if nested inside the archive.
+* **[`cleanup_check.py`](backup-and-drift/cleanup_check.py)** *(v1.3 — tested)*: Compares an archive or trash folder against a live directory using a size-first, lazy-MD5 strategy to isolate genuinely unique files before permanent deletion. Automatically creates `<Archive>/_REVIEW_OUT/` and separates non-duplicates into `Unique_Survivors` (brand-new files) and `Updated_Versions` (same filename as a live file, different content), while ignoring OS junk (`thumbs.db`, `.ds_store`, `desktop.ini`, `.lnk`) and pruning empty review folders.
   * **Typical Use Case (Post-Reorganisation Safety Net):** When syncing large drives after major folder reorganisations (for example, using **FreeFileSync** with versioning enabled so deleted/moved files go to a timestamped archive folder), the archive typically mixes safe-to-delete duplicates (files that were simply moved or renamed on the live drive) with files that were accidentally deleted. Running `cleanup_check.py` before purging the timestamped archive separates those true survivors into a review directory while leaving verified duplicates behind for safe deletion.
 * **[`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py)** *(v1.0 — unit-tested via [`tests/test_directory_drift_sync.py`](backup-and-drift/tests/test_directory_drift_sync.py); last live-tested standalone scripts at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift))*: Unified pre-sync CLI combining `directory_drift_analyser.py` and `automated_drift_reorg.py` (with interactive fallback if run without arguments):
   * **`advise`**: Read-only folder-level report fingerprinting directories by `(total_size, file_count)` above `--min-size-mb` to spot moved or renamed folders before syncing.
