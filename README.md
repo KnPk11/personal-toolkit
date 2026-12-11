@@ -25,7 +25,7 @@ personal-toolkit/
 | :--- | :--- | :--- | :--- |
 | [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.3` | `v1.3` | Tested (auto-sorting `_REVIEW_OUT` into `Unique_Survivors` & `Updated_Versions`) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
-| [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.1` | `v1.1` | Tested (deduplication, external CSS links, title-less fragment skip) |
+| [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.2` | `v1.2` | Tested (inline body CSS `url()` inlining & empty-body skip) |
 | [`Secure-SMBAccess.ps1`](windows-admin/Secure-SMBAccess.ps1) | `v1.0` | `v1.0` | Tested (Port 445 audit & IP-allowlist toggle) |
 | [`Shortcut-Manager.ps1`](windows-admin/Shortcut-Manager.ps1) | `v1.0` | *New — to be tested* | Supersedes [`Repair-Shortcuts.ps1` v1.0 & `Copy-ShortcutTargets.ps1` v1.1](https://github.com/KnPk11/personal-toolkit/tree/7d74017/windows-admin) (`7d74017`) |
 
@@ -46,7 +46,7 @@ personal-toolkit/
 
 ### Web & Media Archival (`web-and-media-archival/`)
 
-* **[`combine_html.py`](web-and-media-archival/combine_html.py)** *(v1.1 — tested)*: Converts saved `"Webpage, Complete"` dumps (`_files`, `_data`, or `" files"`) into self-contained standalone HTML files and stitches multi-page local HTML websites into a single portable document—inlining local CSS and base64-encoded images while preserving external stylesheet links, filtering out embedded iframe targets and title-less fragments, and deduplicating near-identical pages.
+* **[`combine_html.py`](web-and-media-archival/combine_html.py)** *(v1.2 — tested)*: Converts saved `"Webpage, Complete"` dumps (`_files`, `_data`, or `" files"`) into self-contained standalone HTML files and stitches multi-page local HTML websites into a single portable document—inlining local CSS, inline body `url(...)` references, and base64-encoded images while preserving external stylesheet links and skipping embedded iframe targets and empty-body files.
 
 ### Windows Administration (`windows-admin/`)
 
