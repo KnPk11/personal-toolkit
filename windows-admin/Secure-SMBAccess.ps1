@@ -1,21 +1,26 @@
 <#
 .SYNOPSIS
-    Audit Windows Firewall Port 445 (SMB) exposure and toggle strict IP-allowlist mode.
+    Audit Windows Firewall Port 445 (SMB) exposure and harden SMB rules to a trusted IP allowlist (v2.0).
 
 .DESCRIPTION
-    Scans Windows Firewall for enabled inbound/outbound rules allowing TCP port 445
-    and provides an interactive toggle between:
-      1. SECURE Mode   - Disables open SMB rules and enables a dedicated allowlist
-                         rule restricted to $TrustedIPs across all firewall profiles.
-      2. STANDARD Mode - Restores the built-in "File and Printer Sharing" rule group
-                         and disables the custom allowlist rule.
+    Scans active inbound Windows Firewall rules allowing TCP port 445, reports
+    RemoteAddress exposure (flagging LocalSubnet or unrestricted rules), and
+    provides an interactive toggle between:
+      1. SECURE Mode   - Recreates a master allowlist rule for $TrustedIPs and
+                         hijacks existing inbound Port 445 rules (restricting
+                         their RemoteAddress to $TrustedIPs and disabling them)
+                         so Windows cannot silently widen LAN access.
+      2. STANDARD Mode - Disables the custom allowlist rule and restores built-in
+                         "File and Printer Sharing" Port 445 rules to LocalSubnet.
 
 .NOTES
-    Run in an elevated PowerShell session (Run as Administrator).
+    Run in an elevated PowerShell session (Run as Administrator):
+        & ".\Secure-SMBAccess.ps1"
     Update $TrustedIPs below with your own LAN/VPN client IP addresses before running.
 #>
 
 # Run as Administrator
+# Right-click PowerShell -> Run as Administrator -> & ".\Secure-SMBAccess.ps1"
 # ---------------------------------------------------------------------------
 # CONFIGURATION: Replace with your trusted LAN/VPN IPs or CIDR ranges
 $TrustedIPs = @(
@@ -25,82 +30,108 @@ $TrustedIPs = @(
     "10.0.0.2",      # VPN Client 1
     "10.0.0.3"       # VPN Client 2
 )
-# Note: Access over overlay VPNs (e.g. Tailscale) may still work via their own firewall rules
+
 $WhitelistRuleName = "Secure LAN - SMB Access"
 # ---------------------------------------------------------------------------
 
 Clear-Host
-Write-Host "--- SMB Security Diagnostic ---" -ForegroundColor Cyan
+Write-Host "--- IRONCLAD SMB Security Manager v2.0 ---" -ForegroundColor Cyan
 
-# 1. DIAGNOSTIC LOGIC: Find what is currently open
-# We look for ANY rule that is Enabled, Allow, and on Port 445
-$ActiveLeaks = Get-NetFirewallRule | Where-Object { $_.Enabled -eq $True -and $_.Action -eq "Allow" } | Where-Object { $_ | Get-NetFirewallPortFilter | Where-Object { $_.LocalPort -eq 445 } } | Select-Object DisplayName, Profile, Direction
+# Function to find relevant rules to avoid code duplication
+function Get-SMBRules {
+    $rules = Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -ErrorAction SilentlyContinue | 
+             Where-Object { 
+                $portParams = $_ | Get-NetFirewallPortFilter
+                $portParams.LocalPort -eq 445 
+             }
+    return $rules
+}
 
-if ($ActiveLeaks) {
-    Write-Host "WARNING: The following rules are CURRENTLY exposing SMB:" -ForegroundColor Red
-    $ActiveLeaks | Format-Table -AutoSize
+# 1. DIAGNOSTIC SCAN
+$ActiveRules = Get-SMBRules
+if ($ActiveRules) {
+    Write-Host "`nCurrent SMB Exposure (Enabled Rules):" -ForegroundColor Yellow
+    foreach ($rule in $ActiveRules) {
+        $addrParams = $rule | Get-NetFirewallAddressFilter
+        $ips = $addrParams.RemoteAddress
+        
+        if ($ips -eq "LocalSubnet") { $ips = "ENTIRE LAN (Dangerous)" }
+        if (-not $ips) { $ips = "ANYONE (Critical)" }
+        
+        Write-Host " - [$($rule.DisplayName)] allows: $ips"
+    }
 } else {
-    Write-Host "SECURE: No open SMB rules found (Port 445 is closed to the public)." -ForegroundColor Green
+    Write-Host "No active SMB rules found." -ForegroundColor Green
 }
 
 Write-Host "--------------------------------" -ForegroundColor Gray
-Write-Host "1. Enable SECURE Mode (Disable leaks, Whitelist IPs only)"
-Write-Host "2. Enable STANDARD Mode (Allow local LAN/Printing)"
+Write-Host "1. SECURE Mode (Restrict ALL SMB rules to Trusted IPs only)"
+Write-Host "2. STANDARD Mode (Reset Windows defaults - Allow Local LAN)"
 $choice = Read-Host "`nSelect an option (1 or 2)"
 
-# Ensure the Whitelist rule exists (Created if missing)
-$ExistingWhitelist = Get-NetFirewallRule -DisplayName $WhitelistRuleName -ErrorAction SilentlyContinue
-if (-not $ExistingWhitelist) {
-    New-NetFirewallRule -DisplayName $WhitelistRuleName `
-                        -Direction Inbound `
-                        -Action Allow `
-                        -Protocol TCP `
-                        -LocalPort 445 `
-                        -RemoteAddress $TrustedIPs `
-                        -Enabled False `
-                        -Description "Strict Whitelist for SMB." | Out-Null
-}
-
+# --- OPTION 1: SECURE MODE ---
 if ($choice -eq "1") {
-    Write-Host "`nSwitching to SECURE Mode..." -ForegroundColor Yellow
+    Write-Host "`nLocking down SMB..." -ForegroundColor Yellow
     
-    # A. Disable the leaks found in the scan
-    if ($ActiveLeaks) {
-        foreach ($rule in $ActiveLeaks) {
-            # Don't disable our own whitelist rule if it appeared in the scan!
-            if ($rule.DisplayName -ne $WhitelistRuleName) {
-                Set-NetFirewallRule -DisplayName $rule.DisplayName -Enabled False
-                Write-Host "Disabled Rule: $($rule.DisplayName)" -ForegroundColor Gray
-            }
-        }
+    # 1. Clean up old rule
+    Remove-NetFirewallRule -DisplayName $WhitelistRuleName -ErrorAction SilentlyContinue
+
+    # 2. Create Master Whitelist Rule using Splatting (No backticks!)
+    $NewRuleParams = @{
+        DisplayName   = $WhitelistRuleName
+        Direction     = "Inbound"
+        Action        = "Allow"
+        Protocol      = "TCP"
+        LocalPort     = 445
+        RemoteAddress = $TrustedIPs
+        Profile       = "Any"
+    }
+    New-NetFirewallRule @NewRuleParams -ErrorAction SilentlyContinue | Out-Null
+    
+    Write-Host "Created Master Whitelist Rule." -ForegroundColor Gray
+
+    # 3. HIJACK existing built-in rules
+    $AllSMBRules = Get-NetFirewallRule -Direction Inbound | Where-Object { 
+        ($_ | Get-NetFirewallPortFilter).LocalPort -eq 445 
     }
 
-    # B. Enable our strict Whitelist Rule & Force IP Update
-    Set-NetFirewallRule -DisplayName $WhitelistRuleName `
-                        -Enabled True `
-                        -Profile Any `
-                        -RemoteAddress $TrustedIPs
-                        
-    Write-Host "Enabled: $WhitelistRuleName (Applied to ALL profiles)" -ForegroundColor Green
-    Write-Host "Access restricted to trusted IPs only." -ForegroundColor Green
+    foreach ($rule in $AllSMBRules) {
+        if ($rule.DisplayName -ne $WhitelistRuleName) {
+            # Modify rule to ONLY allow trusted IPs
+            Set-NetFirewallRule -Name $rule.Name -RemoteAddress $TrustedIPs
+            
+            # Disable it as a secondary measure
+            Set-NetFirewallRule -Name $rule.Name -Enabled False
+            
+            Write-Host "Hijacked & Secured: $($rule.DisplayName)" -ForegroundColor Gray
+        }
+    }
+    
+    Write-Host "`nSECURE MODE ACTIVE." -ForegroundColor Green
+    Write-Host "ALL SMB rules are now restricted to Trusted IPs."
 }
 
+# --- OPTION 2: STANDARD MODE ---
 elseif ($choice -eq "2") {
-    Write-Host "`nSwitching to STANDARD Mode..." -ForegroundColor Yellow
+    Write-Host "`nRestoring Standard Access..." -ForegroundColor Yellow
 
-    # A. Re-enable standard Windows File Sharing group
-    # This fixes the issue where we couldn't find them if they were already off.
-    Enable-NetFirewallRule -DisplayGroup "File and Printer Sharing"
-    Write-Host "Restored: Standard Windows File & Printer Sharing rules" -ForegroundColor Gray
+    # 1. Disable Custom Rule
+    Set-NetFirewallRule -DisplayName $WhitelistRuleName -Enabled False -ErrorAction SilentlyContinue
 
-    # B. Disable our strict Whitelist Rule (to avoid confusion)
-    Set-NetFirewallRule -DisplayName $WhitelistRuleName -Enabled False
-    Write-Host "Disabled: $WhitelistRuleName" -ForegroundColor Cyan
-    Write-Host "Standard file sharing is now active." -ForegroundColor Green
-} 
-else {
-    Write-Host "Invalid selection. No changes made." -ForegroundColor Red
+    # 2. Find and Fix Built-in Rules
+    $BuiltInRules = Get-NetFirewallRule -DisplayGroup "File and Printer Sharing" -Direction Inbound | Where-Object { 
+        ($_ | Get-NetFirewallPortFilter).LocalPort -eq 445 
+    }
+    
+    foreach ($rule in $BuiltInRules) {
+        # Restore to default LocalSubnet
+        Set-NetFirewallRule -Name $rule.Name -RemoteAddress "LocalSubnet" -Enabled True
+        Write-Host "Restored Default: $($rule.DisplayName)" -ForegroundColor Gray
+    }
+
+    Write-Host "`nSTANDARD MODE ACTIVE." -ForegroundColor Cyan
+    Write-Host "SMB is open to the Local LAN."
 }
 
-Write-Host "`nOperation Complete." -ForegroundColor White
+Write-Host "`nDone." -ForegroundColor White
 Pause
