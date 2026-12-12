@@ -1,137 +1,304 @@
 <#
 .SYNOPSIS
-    Audit Windows Firewall Port 445 (SMB) exposure and harden SMB rules to a trusted IP allowlist (v2.0).
+    Audit Windows Firewall Port 445 (SMB) exposure and enforce a config-driven IP allowlist.
 
 .DESCRIPTION
-    Scans active inbound Windows Firewall rules allowing TCP port 445, reports
-    RemoteAddress exposure (flagging LocalSubnet or unrestricted rules), and
-    provides an interactive toggle between:
-      1. SECURE Mode   - Recreates a master allowlist rule for $TrustedIPs and
-                         hijacks existing inbound Port 445 rules (restricting
-                         their RemoteAddress to $TrustedIPs and disabling them)
-                         so Windows cannot silently widen LAN access.
-      2. STANDARD Mode - Disables the custom allowlist rule and restores built-in
-                         "File and Printer Sharing" Port 445 rules to LocalSubnet.
+    Evolution of IRONCLAD SMB Security Manager (v2.1):
+      - Loads trusted LAN/VPN IP addresses and human-readable labels from an external
+        JSON config file (default: trusted-ips.json beside this script) so private
+        network topology never lives inside the script itself.
+      - Validates all IP/CIDR entries before touching firewall rules to prevent lockouts.
+      - Supports non-interactive CLI modes (-Mode Status | Secure | Standard),
+        -WhatIf dry runs, and an interactive menu fallback when run without arguments.
+      - In Secure mode, creates a master allowlist rule AND hijacks/disables existing
+        built-in inbound Port 445 rules so Windows cannot silently widen access.
 
-.NOTES
-    Run in an elevated PowerShell session (Run as Administrator):
-        & ".\Secure-SMBAccess.ps1"
-    Update $TrustedIPs below with your own LAN/VPN client IP addresses before running.
+.PARAMETER Mode
+    Status   - Read-only diagnostic scan of active inbound TCP 445 exposure.
+    Secure   - Restrict all inbound SMB rules to trusted IPs from ConfigPath.
+    Standard - Restore built-in "File and Printer Sharing" Port 445 rules to LocalSubnet.
+
+.PARAMETER ConfigPath
+    Path to the JSON configuration file. Defaults to "trusted-ips.json" in the
+    same directory as this script.
+
+.EXAMPLE
+    .\Secure-SMBAccess.ps1 -Mode Status
+
+.EXAMPLE
+    .\Secure-SMBAccess.ps1 -Mode Secure -WhatIf
+
+.EXAMPLE
+    .\Secure-SMBAccess.ps1 -Mode Secure -ConfigPath "C:\Tools\private\trusted-ips.json"
 #>
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    [ValidateSet('Status', 'Secure', 'Standard')]
+    [string]$Mode,
 
-# Run as Administrator
-# Right-click PowerShell -> Run as Administrator -> & ".\Secure-SMBAccess.ps1"
-# ---------------------------------------------------------------------------
-# CONFIGURATION: Replace with your trusted LAN/VPN IPs or CIDR ranges
-$TrustedIPs = @(
-    "192.168.1.10",  # Primary Workstation
-    "192.168.1.20",  # Laptop
-    "192.168.1.30",  # Mobile Device
-    "10.0.0.2",      # VPN Client 1
-    "10.0.0.3"       # VPN Client 2
+    [string]$ConfigPath = (Join-Path $PSScriptRoot "trusted-ips.json")
 )
 
-$WhitelistRuleName = "Secure LAN - SMB Access"
-# ---------------------------------------------------------------------------
+$DefaultRuleName = "Secure LAN - SMB Access"
 
-Clear-Host
-Write-Host "--- IRONCLAD SMB Security Manager v2.0 ---" -ForegroundColor Cyan
+# --- Helpers -----------------------------------------------------------------
 
-# Function to find relevant rules to avoid code duplication
-function Get-SMBRules {
-    $rules = Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True -ErrorAction SilentlyContinue | 
-             Where-Object { 
-                $portParams = $_ | Get-NetFirewallPortFilter
-                $portParams.LocalPort -eq 445 
-             }
-    return $rules
+function Test-IsAdministrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-# 1. DIAGNOSTIC SCAN
-$ActiveRules = Get-SMBRules
-if ($ActiveRules) {
-    Write-Host "`nCurrent SMB Exposure (Enabled Rules):" -ForegroundColor Yellow
-    foreach ($rule in $ActiveRules) {
-        $addrParams = $rule | Get-NetFirewallAddressFilter
-        $ips = $addrParams.RemoteAddress
-        
-        if ($ips -eq "LocalSubnet") { $ips = "ENTIRE LAN (Dangerous)" }
-        if (-not $ips) { $ips = "ANYONE (Critical)" }
-        
-        Write-Host " - [$($rule.DisplayName)] allows: $ips"
+function Test-ValidIpOrCidr([string]$Value) {
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    $parts = $Value.Split('/')
+    if ($parts.Count -gt 2) { return $false }
+
+    $ipObj = $null
+    if (-not [System.Net.IPAddress]::TryParse($parts[0], [ref]$ipObj)) {
+        return $false
     }
-} else {
-    Write-Host "No active SMB rules found." -ForegroundColor Green
+
+    if ($parts.Count -eq 2) {
+        $prefix = 0
+        if (-not [int]::TryParse($parts[1], [ref]$prefix)) { return $false }
+        $maxBits = if ($ipObj.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) { 32 } else { 128 }
+        if ($prefix -lt 0 -or $prefix -gt $maxBits) { return $false }
+    }
+    return $true
 }
 
-Write-Host "--------------------------------" -ForegroundColor Gray
-Write-Host "1. SECURE Mode (Restrict ALL SMB rules to Trusted IPs only)"
-Write-Host "2. STANDARD Mode (Reset Windows defaults - Allow Local LAN)"
-$choice = Read-Host "`nSelect an option (1 or 2)"
-
-# --- OPTION 1: SECURE MODE ---
-if ($choice -eq "1") {
-    Write-Host "`nLocking down SMB..." -ForegroundColor Yellow
-    
-    # 1. Clean up old rule
-    Remove-NetFirewallRule -DisplayName $WhitelistRuleName -ErrorAction SilentlyContinue
-
-    # 2. Create Master Whitelist Rule using Splatting (No backticks!)
-    $NewRuleParams = @{
-        DisplayName   = $WhitelistRuleName
-        Direction     = "Inbound"
-        Action        = "Allow"
-        Protocol      = "TCP"
-        LocalPort     = 445
-        RemoteAddress = $TrustedIPs
-        Profile       = "Any"
-    }
-    New-NetFirewallRule @NewRuleParams -ErrorAction SilentlyContinue | Out-Null
-    
-    Write-Host "Created Master Whitelist Rule." -ForegroundColor Gray
-
-    # 3. HIJACK existing built-in rules
-    $AllSMBRules = Get-NetFirewallRule -Direction Inbound | Where-Object { 
-        ($_ | Get-NetFirewallPortFilter).LocalPort -eq 445 
+function Import-TrustedIpConfig([string]$Path, [bool]$Required = $true) {
+    $result = [pscustomobject]@{
+        Loaded    = $false
+        RuleName  = $DefaultRuleName
+        IPs       = @()
+        LabelMap  = @{}
     }
 
-    foreach ($rule in $AllSMBRules) {
-        if ($rule.DisplayName -ne $WhitelistRuleName) {
-            # Modify rule to ONLY allow trusted IPs
-            Set-NetFirewallRule -Name $rule.Name -RemoteAddress $TrustedIPs
-            
-            # Disable it as a secondary measure
-            Set-NetFirewallRule -Name $rule.Name -Enabled False
-            
-            Write-Host "Hijacked & Secured: $($rule.DisplayName)" -ForegroundColor Gray
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        if ($Required) {
+            throw "Config file not found: '$Path'. Copy 'trusted-ips.example.json' to 'trusted-ips.json' and add your trusted IPs first."
+        }
+        return $result
+    }
+
+    try {
+        $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        throw "Failed to parse JSON config '$Path': $($_.Exception.Message)"
+    }
+
+    if ($raw.whitelistRuleName -and -not [string]::IsNullOrWhiteSpace([string]$raw.whitelistRuleName)) {
+        $result.RuleName = [string]$raw.whitelistRuleName
+    }
+
+    $ips = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+
+    foreach ($entry in @($raw.trustedIPs)) {
+        $ip = $null
+        $label = $null
+
+        if ($entry -is [string]) {
+            $ip = $entry.Trim()
+        } elseif ($null -ne $entry -and $entry.PSObject.Properties['ip']) {
+            $ip = ([string]$entry.ip).Trim()
+            if ($entry.PSObject.Properties['label'] -and $entry.label) {
+                $label = ([string]$entry.label).Trim()
+            }
+        }
+
+        if (-not (Test-ValidIpOrCidr $ip)) {
+            throw "Invalid IP or CIDR entry in '$Path': '$ip'"
+        }
+
+        if (-not $seen.ContainsKey($ip)) {
+            $seen[$ip] = $true
+            $ips.Add($ip)
+        }
+        if ($label) {
+            $result.LabelMap[$ip] = $label
         }
     }
-    
-    Write-Host "`nSECURE MODE ACTIVE." -ForegroundColor Green
-    Write-Host "ALL SMB rules are now restricted to Trusted IPs."
+
+    if ($Required -and $ips.Count -eq 0) {
+        throw "Config '$Path' contains no trustedIPs entries. Aborting to prevent SMB lockout."
+    }
+
+    $result.IPs = @($ips)
+    $result.Loaded = $true
+    return $result
 }
 
-# --- OPTION 2: STANDARD MODE ---
-elseif ($choice -eq "2") {
-    Write-Host "`nRestoring Standard Access..." -ForegroundColor Yellow
-
-    # 1. Disable Custom Rule
-    Set-NetFirewallRule -DisplayName $WhitelistRuleName -Enabled False -ErrorAction SilentlyContinue
-
-    # 2. Find and Fix Built-in Rules
-    $BuiltInRules = Get-NetFirewallRule -DisplayGroup "File and Printer Sharing" -Direction Inbound | Where-Object { 
-        ($_ | Get-NetFirewallPortFilter).LocalPort -eq 445 
+function Get-InboundSmbRules([switch]$EnabledOnly) {
+    $params = @{
+        Direction   = "Inbound"
+        ErrorAction = "SilentlyContinue"
     }
-    
-    foreach ($rule in $BuiltInRules) {
-        # Restore to default LocalSubnet
-        Set-NetFirewallRule -Name $rule.Name -RemoteAddress "LocalSubnet" -Enabled True
-        Write-Host "Restored Default: $($rule.DisplayName)" -ForegroundColor Gray
+    if ($EnabledOnly) {
+        $params.Action  = "Allow"
+        $params.Enabled = "True"
+    }
+
+    return @(Get-NetFirewallRule @params | Where-Object {
+        $portFilter = $_ | Get-NetFirewallPortFilter
+        @($portFilter.LocalPort) -contains "445"
+    })
+}
+
+function Format-AddressList([string[]]$Addresses, [hashtable]$LabelMap) {
+    if (-not $Addresses -or $Addresses.Count -eq 0 -or ($Addresses -contains "Any")) {
+        return "ANYONE (Critical)"
+    }
+
+    $formatted = foreach ($addr in $Addresses) {
+        if ($addr -eq "LocalSubnet") {
+            "ENTIRE LAN (Dangerous)"
+        } elseif ($LabelMap -and $LabelMap.ContainsKey($addr)) {
+            "$addr ($($LabelMap[$addr]))"
+        } else {
+            $addr
+        }
+    }
+    return ($formatted -join ", ")
+}
+
+function Show-SmbStatus([hashtable]$LabelMap) {
+    $activeRules = Get-InboundSmbRules -EnabledOnly
+    if ($activeRules.Count -gt 0) {
+        Write-Host "`nCurrent SMB Exposure (Enabled Inbound Port 445 Rules):" -ForegroundColor Yellow
+        foreach ($rule in $activeRules) {
+            $addrFilter = $rule | Get-NetFirewallAddressFilter
+            $summary = Format-AddressList @($addrFilter.RemoteAddress) $LabelMap
+            Write-Host " - [$($rule.DisplayName)] allows: $summary"
+        }
+    } else {
+        Write-Host "`nNo active inbound SMB (Port 445) allow rules found." -ForegroundColor Green
+    }
+}
+
+# --- Main Execution ----------------------------------------------------------
+
+$interactive = [string]::IsNullOrEmpty($Mode)
+
+if ($interactive) {
+    Clear-Host
+}
+Write-Host "--- IRONCLAD SMB Security Manager v2.1 ---" -ForegroundColor Cyan
+
+# Best-effort config load for labelling IPs during the initial diagnostic scan
+$config = $null
+try {
+    $config = Import-TrustedIpConfig -Path $ConfigPath -Required:$false
+} catch {
+    Write-Warning $_.Exception.Message
+    $config = [pscustomobject]@{ Loaded = $false; RuleName = $DefaultRuleName; IPs = @(); LabelMap = @{} }
+}
+
+Show-SmbStatus -LabelMap $config.LabelMap
+
+if ($interactive) {
+    Write-Host "--------------------------------" -ForegroundColor Gray
+    Write-Host "1. SECURE Mode   (Restrict ALL inbound SMB rules to Trusted IPs only)"
+    Write-Host "2. STANDARD Mode (Reset Windows defaults - Allow Local LAN)"
+    Write-Host "3. STATUS only   (Exit without changes)"
+    $choice = (Read-Host "`nSelect an option (1, 2, or 3)").Trim()
+
+    switch ($choice) {
+        "1" { $Mode = "Secure" }
+        "2" { $Mode = "Standard" }
+        "3" { $Mode = "Status" }
+        default {
+            Write-Host "Invalid selection. No changes made." -ForegroundColor Red
+            Pause
+            exit 1
+        }
+    }
+}
+
+if ($Mode -eq "Status") {
+    if ($interactive) { Pause }
+    exit 0
+}
+
+if (-not (Test-IsAdministrator)) {
+    Write-Error "Mode '$Mode' modifies Windows Firewall rules and requires an elevated PowerShell session (Run as Administrator)."
+    if ($interactive) { Pause }
+    exit 1
+}
+
+# --- SECURE MODE -------------------------------------------------------------
+if ($Mode -eq "Secure") {
+    try {
+        $config = Import-TrustedIpConfig -Path $ConfigPath -Required:$true
+    } catch {
+        Write-Error $_.Exception.Message
+        if ($interactive) { Pause }
+        exit 1
+    }
+
+    $ruleName   = $config.RuleName
+    $trustedIPs = $config.IPs
+
+    Write-Host "`nLocking down SMB using $($trustedIPs.Count) trusted IP(s) from '$ConfigPath'..." -ForegroundColor Yellow
+
+    if ($PSCmdlet.ShouldProcess($ruleName, "Create/replace master Port 445 allowlist rule")) {
+        Remove-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+
+        $newRuleParams = @{
+            DisplayName   = $ruleName
+            Direction     = "Inbound"
+            Action        = "Allow"
+            Protocol      = "TCP"
+            LocalPort     = 445
+            RemoteAddress = $trustedIPs
+            Profile       = "Any"
+            Description   = "Strict IP allowlist for SMB (managed by Secure-SMBAccess.ps1)."
+        }
+        New-NetFirewallRule @newRuleParams -ErrorAction Stop | Out-Null
+        Write-Host "Created Master Allowlist Rule: $ruleName" -ForegroundColor Gray
+    }
+
+    # Hijack and disable all other inbound Port 445 rules so Windows cannot silently widen access
+    $allSmbRules = Get-InboundSmbRules
+    foreach ($rule in $allSmbRules) {
+        if ($rule.DisplayName -ne $ruleName) {
+            if ($PSCmdlet.ShouldProcess($rule.DisplayName, "Restrict RemoteAddress to trusted IPs and disable rule")) {
+                Set-NetFirewallRule -Name $rule.Name -RemoteAddress $trustedIPs -Enabled False -ErrorAction Stop
+                Write-Host "Hijacked & Disabled: $($rule.DisplayName)" -ForegroundColor Gray
+            }
+        }
+    }
+
+    Write-Host "`nSECURE MODE ACTIVE." -ForegroundColor Green
+    Write-Host "All inbound SMB rules are now restricted to Trusted IPs."
+}
+
+# --- STANDARD MODE -----------------------------------------------------------
+elseif ($Mode -eq "Standard") {
+    $ruleName = $config.RuleName
+    Write-Host "`nRestoring Standard LAN Access..." -ForegroundColor Yellow
+
+    if ($PSCmdlet.ShouldProcess($ruleName, "Disable custom SMB allowlist rule")) {
+        Set-NetFirewallRule -DisplayName $ruleName -Enabled False -ErrorAction SilentlyContinue
+    }
+
+    $builtInRules = @(Get-NetFirewallRule -DisplayGroup "File and Printer Sharing" -Direction Inbound -ErrorAction SilentlyContinue | Where-Object {
+        $portFilter = $_ | Get-NetFirewallPortFilter
+        @($portFilter.LocalPort) -contains "445"
+    })
+
+    foreach ($rule in $builtInRules) {
+        if ($PSCmdlet.ShouldProcess($rule.DisplayName, "Restore RemoteAddress to LocalSubnet and enable rule")) {
+            Set-NetFirewallRule -Name $rule.Name -RemoteAddress "LocalSubnet" -Enabled True -ErrorAction Stop
+            Write-Host "Restored Default: $($rule.DisplayName)" -ForegroundColor Gray
+        }
     }
 
     Write-Host "`nSTANDARD MODE ACTIVE." -ForegroundColor Cyan
-    Write-Host "SMB is open to the Local LAN."
+    Write-Host "SMB is open to the Local LAN (LocalSubnet)."
 }
 
 Write-Host "`nDone." -ForegroundColor White
-Pause
+if ($interactive) { Pause }

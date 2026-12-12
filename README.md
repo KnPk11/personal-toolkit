@@ -19,7 +19,8 @@ personal-toolkit/
 │   └── combine_html.py             # Offline HTML & asset bundler / page stitcher
 └── windows-admin/
     ├── Secure-SMBAccess.ps1        # Windows Firewall Port 445 audit & IP-allowlist toggle
-    └── Shortcut-Manager.ps1        # Unified audit / repair / export tool for shortcut collections
+    ├── Shortcut-Manager.ps1        # Unified audit / repair / export tool for shortcut collections
+    └── trusted-ips.example.json    # Template IP/CIDR allowlist config for Secure-SMBAccess.ps1
 ```
 
 ## Available Tools
@@ -30,7 +31,7 @@ personal-toolkit/
 | [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.4` | `v1.3` ([`df04847`](https://github.com/KnPk11/personal-toolkit/commit/df04847)) | Unit-tested (`--dry-run`, `--two-way`, `--hash`, CLI flags; live Windows run pending) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.2` | `v1.2` | Tested (inline body CSS `url()` inlining & empty-body skip) |
-| [`Secure-SMBAccess.ps1`](windows-admin/Secure-SMBAccess.ps1) | `v2.0` | `v2.0` | Tested (RemoteAddress exposure audit & built-in SMB rule hijacking) |
+| [`Secure-SMBAccess.ps1`](windows-admin/Secure-SMBAccess.ps1) | `v2.1` | `v2.0` ([`44bf070`](https://github.com/KnPk11/personal-toolkit/commit/44bf070)) | New — to be tested (external `trusted-ips.json` config, `-Mode Status/Secure/Standard`, `-WhatIf`) |
 | [`Shortcut-Manager.ps1`](windows-admin/Shortcut-Manager.ps1) | `v1.0` | *New — to be tested* | Supersedes [`Repair-Shortcuts.ps1` v1.0 & `Copy-ShortcutTargets.ps1` v1.1](https://github.com/KnPk11/personal-toolkit/tree/7d74017/windows-admin) (`7d74017`) |
 
 ### AutoHotkey Utilities (`ahk-utilities/`)
@@ -58,7 +59,15 @@ personal-toolkit/
 
 ### Windows Administration (`windows-admin/`)
 
-* **[`Secure-SMBAccess.ps1`](windows-admin/Secure-SMBAccess.ps1)** *(v2.0 — tested)*: Elevated PowerShell utility that audits active inbound Windows Firewall Port 445 (SMB) rules—flagging `LocalSubnet` or unrestricted `RemoteAddress` exposure—and toggles between **SECURE Mode** (recreating a splatted master allowlist rule and hijacking/disabling built-in Port 445 rules so Windows cannot silently widen access) and **STANDARD Mode** (restoring built-in `"File and Printer Sharing"` Port 445 rules to `LocalSubnet`).
+* **[`Secure-SMBAccess.ps1`](windows-admin/Secure-SMBAccess.ps1)** *(v2.1 — new, to be tested; last live-tested version `v2.0` at [`44bf070`](https://github.com/KnPk11/personal-toolkit/commit/44bf070))*: PowerShell utility that audits active inbound Windows Firewall Port 445 (SMB) exposure and enforces a strict IP/CIDR allowlist loaded from an external `trusted-ips.json` config (copy [`trusted-ips.example.json`](windows-admin/trusted-ips.example.json) to `trusted-ips.json`, which is `.gitignore`d so private LAN/VPN topology stays out of Git). Validates all IP/CIDR entries with lockout protection before modifying rules, supports non-interactive CLI modes (`-Mode Status | Secure | Standard`), `-WhatIf` dry runs, and an interactive menu fallback:
+
+  ```powershell
+  Copy-Item .\windows-admin\trusted-ips.example.json .\windows-admin\trusted-ips.json
+  .\windows-admin\Secure-SMBAccess.ps1 -Mode Status              # Read-only exposure audit (no elevation needed)
+  .\windows-admin\Secure-SMBAccess.ps1 -Mode Secure -WhatIf      # Preview firewall lockdown (Run as Administrator)
+  .\windows-admin\Secure-SMBAccess.ps1 -Mode Secure              # Enforce IP allowlist & hijack built-in Port 445 rules
+  .\windows-admin\Secure-SMBAccess.ps1 -Mode Standard            # Restore default LocalSubnet LAN sharing
+  ```
 * **[`Shortcut-Manager.ps1`](windows-admin/Shortcut-Manager.ps1)** *(v1.0 — new, to be tested)*: Unified PowerShell CLI combining and superseding `Repair-Shortcuts.ps1` and `Copy-ShortcutTargets.ps1` (last tested standalone versions preserved at [`7d74017`](https://github.com/KnPk11/personal-toolkit/tree/7d74017/windows-admin)). Supports `-WhatIf` dry runs for `repair` and `export`, and falls back to interactive prompts if parameters are omitted:
   * **`audit`**: Read-only scan reporting healthy, broken, folder, and empty shortcuts.
   * **`repair`**: Re-points broken `.lnk` targets using an up-front $O(N + M)$ hashtable index across three tiers (**Exact filename** → **Punctuation-normalised basename + extension** → **`YYYY-MM-DD HH-MM-SS.mmm` timestamp prefix**) and renames the `.lnk` file to match.
