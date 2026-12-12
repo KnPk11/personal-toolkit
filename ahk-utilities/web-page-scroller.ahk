@@ -4,139 +4,297 @@ Persistent(true)
 CoordMode("Mouse", "Screen")
 CoordMode("ToolTip", "Screen")
 
-; Web Page Scroller (v2.0 — AutoHotkey v2)
+; Web Page Scroller (v2.1 — AutoHotkey v2)
 ;
-; Works in any browser, because it sends ordinary scroll and click input to
-; whatever window is under the pointer. Double-click this file. Point the
-; mouse at the feed. Then:
+; Browser-agnostic auto-scroller and "Load more" auto-clicker for pre-loading
+; long feeds, infinite-scroll pages, and chat histories before offline archival.
 ;
-;   F6         wheel down          Shift+F6   wheel up (chat history)
+; Trigger via clickable GUI buttons OR global hotkeys:
+;   F6         Wheel down          Shift+F6   Wheel up (chat history)
 ;   F7         Page Down           Shift+F7   Page Up
-;   F8         click under the pointer, again and again (Load more, See more)
-;   Esc        stop
-;   same key   stop that action
+;   F8         Auto-click under pointer ("Load more" / "See more")
+;   Esc        Stop (pressing/clicking the active mode again also stops)
 ;
-; F7 reaches whatever is focused, so click the page first and leave the caret
-; out of a comment box. F6 and F8 use the pointer, which is the reliable one
-; for a column that scrolls inside the page. Speed 1 is about the v1.0 script.
-; Speed 10 is as fast as this approach can go.
-;
-; Closing the window leaves the hotkeys running. Quit from the tray icon.
-; Needs AutoHotkey v2: https://www.autohotkey.com/
+; Closing the window hides it to the system tray; quit from the tray icon.
 
 iniFile := A_ScriptDir "\page-scroller.ini"
-state := {running: false, mode: "", dir: 1, anchorX: 0, anchorY: 0, inTick: false}
+state := {
+    running: false,
+    countingDown: false,
+    countdownLeft: 0,
+    mode: "",
+    dir: 1,
+    anchorX: 0,
+    anchorY: 0,
+    anchorArmed: false,
+    targetWin: 0,
+    lastExternalWin: 0,
+    inTick: false
+}
 
-savedSpeed := Integer(IniRead(iniFile, "main", "speed", "5"))
+try {
+    savedSpeed := Integer(IniRead(iniFile, "main", "speed", "5"))
+} catch {
+    savedSpeed := 5
+}
 if (savedSpeed < 1 || savedSpeed > 10)
     savedSpeed := 5
-stopChecked := IniRead(iniFile, "main", "stopOnMove", "1") != "0"
-topChecked := IniRead(iniFile, "main", "onTop", "1") != "0"
 
-g := Gui(topChecked ? "+AlwaysOnTop" : "", "Page scroller")
-g.SetFont("s10", "Segoe UI")
-g.AddText("w340", "Point the mouse at the feed, then press a hotkey.")
-g.AddText("xm y+8", "Speed")
-speedSlider := g.AddSlider("x+8 yp-4 Range1-10 ToolTip w200", savedSpeed)
-speedLabel := g.AddText("x+8 yp+4 w70", "")
-stopOnMove := g.AddCheckbox("xm y+8 " (stopChecked ? "Checked" : ""), "Stop when the mouse moves")
-onTop := g.AddCheckbox("x+16 yp " (topChecked ? "Checked" : ""), "Keep on top")
-status := g.AddText("xm y+10 w340 h40", "")
-g.AddButton("xm w80", "Stop").OnEvent("Click", (*) => Stop())
-g.AddText("xm y+10 w340", "F6 wheel down`tShift+F6 wheel up")
-g.AddText("xm w340", "F7 Page Down`tShift+F7 Page Up")
-g.AddText("xm w340", "F8 click the button under the pointer")
-g.AddText("xm y+6 w340 cGray", "Esc stops. The same hotkey stops it too.")
+; Both checkboxes default to OFF so the window isn't stuck on top and mouse nudges don't kill scrolling
+stopChecked := IniRead(iniFile, "main", "stopOnMouseMove", "0") = "1"
+topChecked  := IniRead(iniFile, "main", "alwaysOnTop", "0") = "1"
 
-speedSlider.OnEvent("Change", (*) => (ApplySpeed(), SaveIni()))
-stopOnMove.OnEvent("Click", (*) => SaveIni())
-onTop.OnEvent("Click", (*) => (g.Opt(onTop.Value ? "+AlwaysOnTop" : "-AlwaysOnTop"), SaveIni()))
+g := Gui(topChecked ? "+AlwaysOnTop" : "", "Page Scroller")
+g.SetFont("s9", "Segoe UI")
+
+btnWheelDown := g.AddButton("xm w165 h30", "Wheel Down (F6)")
+btnWheelUp   := g.AddButton("x+10 yp w165 h30", "Wheel Up (Shift+F6)")
+btnPageDown  := g.AddButton("xm y+6 w165 h30", "Page Down (F7)")
+btnPageUp    := g.AddButton("x+10 yp w165 h30", "Page Up (Shift+F7)")
+btnClick     := g.AddButton("xm y+6 w165 h30", "Auto-Click (F8)")
+btnStop      := g.AddButton("x+10 yp w165 h30", "Stop (Esc)")
+
+g.AddText("xm y+12", "Speed")
+speedSlider := g.AddSlider("x+8 yp-4 Range1-10 ToolTip w195", savedSpeed)
+speedLabel  := g.AddText("x+8 yp+4 w95", "")
+
+chkStopOnMove := g.AddCheckbox("xm y+8 " (stopChecked ? "Checked" : ""), "Stop when mouse moves")
+chkOnTop      := g.AddCheckbox("x+18 yp " (topChecked ? "Checked" : ""), "Keep on top")
+
+statusLabel := g.AddText("xm y+10 w340 h34", "Idle — click a button above or press F6–F8.")
+
+btnWheelDown.OnEvent("Click", (*) => ToggleMode("wheel", 1, true))
+btnWheelUp.OnEvent("Click",   (*) => ToggleMode("wheel", -1, true))
+btnPageDown.OnEvent("Click",  (*) => ToggleMode("page", 1, true))
+btnPageUp.OnEvent("Click",    (*) => ToggleMode("page", -1, true))
+btnClick.OnEvent("Click",     (*) => ToggleMode("click", 1, true))
+btnStop.OnEvent("Click",      (*) => StopMode("Stopped"))
+
+speedSlider.OnEvent("Change", (*) => (UpdateSpeedDisplay(), SaveSettings()))
+chkStopOnMove.OnEvent("Click", (*) => (state.anchorArmed := false, SaveSettings()))
+chkOnTop.OnEvent("Click", (*) => (g.Opt(chkOnTop.Value ? "+AlwaysOnTop" : "-AlwaysOnTop"), SaveSettings()))
 g.OnEvent("Close", (*) => g.Hide())
-g.OnEvent("Escape", (*) => state.running ? Stop() : g.Hide())
-OnExit((*) => SaveIni())
+g.OnEvent("Escape", (*) => (state.running || state.countingDown) ? StopMode("Stopped") : g.Hide())
+OnExit((*) => SaveSettings())
 
-; Standard tray items are not "custom", so Insert before them is unreliable.
-; Show and Stop sit at the bottom. Double-click the icon to show the window.
 A_TrayMenu.Add()
 A_TrayMenu.Add("Show", (*) => g.Show())
-A_TrayMenu.Add("Stop", (*) => Stop())
+A_TrayMenu.Add("Stop", (*) => StopMode("Stopped"))
 A_TrayMenu.Default := "Show"
-A_IconTip := "Page scroller"
+A_IconTip := "Page Scroller"
 
-ApplySpeed()
-ShowWindow()
+; Track the most recent browser/app window so GUI button clicks know which window to scroll
+TrackActiveWindow()
+SetTimer(TrackActiveWindow, 250)
 
-$F6:: Toggle("wheel", 1)
-$+F6:: Toggle("wheel", -1)
-$F7:: Toggle("page", 1)
-$+F7:: Toggle("page", -1)
-$F8:: Toggle("click", 1)
+UpdateSpeedDisplay()
+ShowMainWindow()
 
-#HotIf state.running
-Esc:: Stop()
-~LButton:: UserClicked()
-~RButton:: UserClicked()
+; Native RegisterHotKey bindings (no '$' low-level hook restriction)
+F6::  ToggleMode("wheel", 1, false)
++F6:: ToggleMode("wheel", -1, false)
+F7::  ToggleMode("page", 1, false)
++F7:: ToggleMode("page", -1, false)
+F8::  ToggleMode("click", 1, false)
+
+#HotIf (state.running || state.countingDown)
+Esc:: StopMode("Stopped")
 #HotIf
 
-Toggle(mode, dir) {
-    if (state.running && state.mode = mode && state.dir = dir)
-        Stop()
-    else
-        Start(mode, dir)
+IsUsableWindow(hwnd) {
+    if (!hwnd || hwnd = g.Hwnd)
+        return false
+    try {
+        cls := WinGetClass(hwnd)
+        if (cls = "Progman" || cls = "WorkerW" || cls = "Shell_TrayWnd" || cls = "Shell_SecondaryTrayWnd")
+            return false
+        if (WinGetMinMax(hwnd) = -1)
+            return false
+        if !(WinGetStyle(hwnd) & 0x10000000) ; WS_VISIBLE
+            return false
+        if (WinGetExStyle(hwnd) & 0x00000080) ; WS_EX_TOOLWINDOW
+            return false
+        return true
+    } catch {
+        return false
+    }
 }
 
-Start(mode, dir) {
-    MouseGetPos(&ax, &ay, &win)
-    if (win = g.Hwnd) {
-        ShowHint("Point the mouse at the page, then try again.")
+TrackActiveWindow() {
+    try {
+        activeHwnd := WinExist("A")
+        if IsUsableWindow(activeHwnd)
+            state.lastExternalWin := activeHwnd
+    }
+}
+
+ResolveTargetWindow(underMouseHwnd := 0) {
+    if IsUsableWindow(underMouseHwnd)
+        return underMouseHwnd
+    if IsUsableWindow(state.lastExternalWin)
+        return state.lastExternalWin
+    for hwnd in WinGetList() {
+        if IsUsableWindow(hwnd)
+            return hwnd
+    }
+    return 0
+}
+
+ToggleMode(mode, dir, fromGui := false) {
+    if ((state.running || state.countingDown) && state.mode = mode && state.dir = dir)
+        StopMode("Stopped")
+    else
+        StartMode(mode, dir, fromGui)
+}
+
+StartMode(mode, dir, fromGui := false) {
+    SetTimer(CountdownTick, 0)
+    SetTimer(RunTick, 0)
+    state.countingDown := false
+    state.running := false
+
+    MouseGetPos(&mx, &my, &underWin)
+
+    ; Clicking "Auto-Click (F8)" inside the GUI gives 3 seconds to place the pointer over the target button
+    if (mode = "click" && (fromGui || underWin = g.Hwnd)) {
+        state.mode := "click"
+        state.dir := 1
+        state.countingDown := true
+        state.countdownLeft := 3
+        msg := "Move pointer onto target button... " state.countdownLeft "s"
+        UpdateUiStatus(msg)
+        ShowPopupHint(msg)
+        SetTimer(CountdownTick, 1000)
         return
     }
-    state.running := true
+
+    targetHwnd := ResolveTargetWindow(underWin != g.Hwnd ? underWin : 0)
+    if (!targetHwnd && mode = "page") {
+        UpdateUiStatus("Open or click a browser window first, then try again.")
+        return
+    }
+
+    state.targetWin := targetHwnd
     state.mode := mode
     state.dir := dir
-    state.anchorX := ax
-    state.anchorY := ay
-    SetTimer(Tick, Delay())
-    Tick()
-    RefreshStatus()
-    ShowHint(StatusText())
-    A_IconTip := StatusText()
+    state.running := true
+
+    if (underWin != g.Hwnd) {
+        state.anchorX := mx
+        state.anchorY := my
+        state.anchorArmed := true
+    } else {
+        state.anchorArmed := false
+    }
+
+    ; Focus the target browser window if Page Scroller currently holds focus
+    if (targetHwnd && (fromGui || mode = "page" || WinActive(g.Hwnd))) {
+        try {
+            WinActivate(targetHwnd)
+            WinWaitActive(targetHwnd, , 0.25)
+        }
+    }
+
+    SetTimer(RunTick, GetDelayMs())
+    RunTick()
+    UpdateUiStatus()
+    ShowPopupHint(BuildStatusText())
 }
 
-Stop() {
-    wasRunning := state.running
+CountdownTick() {
+    if !state.countingDown
+        return
+    state.countdownLeft -= 1
+    if (state.countdownLeft > 0) {
+        msg := "Move pointer onto target button... " state.countdownLeft "s"
+        UpdateUiStatus(msg)
+        ShowPopupHint(msg)
+        return
+    }
+
+    SetTimer(CountdownTick, 0)
+    state.countingDown := false
+
+    MouseGetPos(&mx, &my, &underWin)
+    if (underWin = g.Hwnd) {
+        StopMode("Cancelled — pointer was still over Page Scroller.")
+        return
+    }
+
+    state.targetWin := underWin
+    state.anchorX := mx
+    state.anchorY := my
+    state.anchorArmed := true
+    state.running := true
+    SetTimer(RunTick, GetDelayMs())
+    RunTick()
+    UpdateUiStatus()
+    ShowPopupHint(BuildStatusText())
+}
+
+StopMode(reason := "Stopped") {
+    wasActive := state.running || state.countingDown
     state.running := false
-    SetTimer(Tick, 0)
-    RefreshStatus()
-    A_IconTip := "Page scroller"
-    if wasRunning
-        ShowHint("Stopped")
+    state.countingDown := false
+    state.anchorArmed := false
+    SetTimer(RunTick, 0)
+    SetTimer(CountdownTick, 0)
+    A_IconTip := "Page Scroller"
+    if wasActive {
+        UpdateUiStatus(reason)
+        ShowPopupHint(reason)
+    } else {
+        UpdateUiStatus()
+    }
 }
 
-UserClicked() {
-    ; Synthetic clicks sent at default SendLevel 0 are ignored by mouse-hook hotkeys.
-    if state.running
-        Stop()
-}
-
-Tick() {
+RunTick() {
     if (!state.running || state.inTick)
         return
     state.inTick := true
     try {
-        MouseGetPos(&x, &y)
-        limit := state.mode = "click" ? 25 : 90
-        if (stopOnMove.Value && (Abs(x - state.anchorX) > limit || Abs(y - state.anchorY) > limit)) {
-            Stop()
-            ShowHint("Stopped because the mouse moved.")
+        MouseGetPos(&mx, &my, &underWin)
+
+        ; Arm stop-on-move once the pointer has left the Page Scroller window
+        if (!state.anchorArmed && underWin != g.Hwnd) {
+            state.anchorX := mx
+            state.anchorY := my
+            state.anchorArmed := true
+        }
+
+        limit := state.mode = "click" ? 40 : 200
+        if (chkStopOnMove.Value && state.anchorArmed && (Abs(mx - state.anchorX) > limit || Abs(my - state.anchorY) > limit)) {
+            StopMode("Stopped — mouse moved.")
             return
         }
+
         if (state.mode = "wheel") {
-            key := state.dir > 0 ? "WheelDown" : "WheelUp"
-            Send("{" key " " Notches() "}")
+            notches := GetWheelNotches()
+            if (underWin = g.Hwnd) {
+                ; Pointer is still resting on the GUI button: scroll the activated target window via arrow keys
+                if (state.targetWin && !WinActive(state.targetWin)) {
+                    try {
+                        WinActivate(state.targetWin)
+                    }
+                }
+                arrowKey := state.dir > 0 ? "Down" : "Up"
+                Send("{" arrowKey " " (notches * 3) "}")
+            } else {
+                wheelKey := state.dir > 0 ? "WheelDown" : "WheelUp"
+                Send("{" wheelKey " " notches "}")
+            }
         } else if (state.mode = "page") {
+            if (state.targetWin && WinActive(g.Hwnd)) {
+                try {
+                    WinActivate(state.targetWin)
+                }
+            }
             Send(state.dir > 0 ? "{PgDn}" : "{PgUp}")
         } else {
+            if (underWin = g.Hwnd) {
+                StopMode("Stopped — pointer moved over Page Scroller.")
+                return
+            }
             Click()
         }
     } finally {
@@ -144,90 +302,93 @@ Tick() {
     }
 }
 
-Speed() {
-    n := Round(speedSlider.Value)
-    if (n < 1)
+GetSpeedLevel() {
+    lvl := Round(speedSlider.Value)
+    if (lvl < 1)
         return 1
-    if (n > 10)
+    if (lvl > 10)
         return 10
-    return n
+    return lvl
 }
 
 ; Milliseconds between actions. Speed 1 matches the v1.0 wheel / Page Down loop.
-Delay() {
-    speed := Speed()
+GetDelayMs() {
+    lvl := GetSpeedLevel()
     if (state.mode = "page")
-        return 460 - (speed - 1) * 40
+        return 460 - (lvl - 1) * 40
     if (state.mode = "click")
-        return 520 - (speed - 1) * 40
-    return 170 - (speed - 1) * 16
+        return 520 - (lvl - 1) * 40
+    return 170 - (lvl - 1) * 16
 }
 
-Notches() {
-    speed := Speed()
-    if (speed >= 9)
+GetWheelNotches() {
+    lvl := GetSpeedLevel()
+    if (lvl >= 9)
         return 3
-    if (speed >= 7)
+    if (lvl >= 7)
         return 2
     return 1
 }
 
-ApplySpeed() {
+UpdateSpeedDisplay() {
     names := ["old pace", "old pace", "steady", "steady", "quicker", "quicker", "fast", "fast", "max", "max"]
-    speedLabel.Text := Speed() " · " names[Speed()]
+    lvl := GetSpeedLevel()
+    speedLabel.Text := lvl " · " names[lvl]
     if state.running {
-        SetTimer(Tick, Delay())
-        RefreshStatus()
+        SetTimer(RunTick, GetDelayMs())
+        UpdateUiStatus()
     }
 }
 
-StatusText() {
+BuildStatusText() {
     if !state.running
-        return "Idle"
-    every := "every " Delay() " ms"
+        return "Idle — click a button above or press F6–F8."
+    every := "every " GetDelayMs() " ms"
     if (state.mode = "wheel") {
         way := state.dir > 0 ? "Wheel down" : "Wheel up"
-        n := Notches()
-        extra := n > 1 ? " · " n " notches" : ""
+        notches := GetWheelNotches()
+        extra := notches > 1 ? " · " notches " notches" : ""
         return way " · " every extra
     }
     if (state.mode = "page")
         return (state.dir > 0 ? "Page Down" : "Page Up") " · " every
-    return "Clicking under the pointer · " every
+    return "Auto-clicking under pointer · " every
 }
 
-RefreshStatus() {
-    status.Text := StatusText()
-    g.Title := state.running ? "Page scroller — on" : "Page scroller"
+UpdateUiStatus(customText := "") {
+    txt := customText != "" ? customText : BuildStatusText()
+    statusLabel.Text := txt
+    g.Title := (state.running || state.countingDown) ? "Page Scroller — Active" : "Page Scroller"
+    A_IconTip := state.running ? txt : "Page Scroller"
 }
 
-ShowHint(text) {
-    ToolTip(text, 24, 24)
-    SetTimer(RemoveHint, -1400)
+ShowPopupHint(msg) {
+    ToolTip(msg, 24, 24)
+    SetTimer(ClearPopupHint, -1500)
 }
 
-RemoveHint() {
+ClearPopupHint() {
     ToolTip()
 }
 
-SaveIni() {
-    IniWrite(Speed(), iniFile, "main", "speed")
-    IniWrite(stopOnMove.Value ? "1" : "0", iniFile, "main", "stopOnMove")
-    IniWrite(onTop.Value ? "1" : "0", iniFile, "main", "onTop")
+SaveSettings() {
+    IniWrite(GetSpeedLevel(), iniFile, "main", "speed")
+    IniWrite(chkStopOnMove.Value ? "1" : "0", iniFile, "main", "stopOnMouseMove")
+    IniWrite(chkOnTop.Value ? "1" : "0", iniFile, "main", "alwaysOnTop")
     try {
-        WinGetPos(&x, &y, &w, &h, g.Hwnd)
-        if (x > -10000 && y > -10000) {
-            IniWrite(x, iniFile, "main", "x")
-            IniWrite(y, iniFile, "main", "y")
+        WinGetPos(&wx, &wy, &ww, &wh, g.Hwnd)
+        if (wx > -10000 && wy > -10000) {
+            IniWrite(wx, iniFile, "main", "x")
+            IniWrite(wy, iniFile, "main", "y")
         }
     }
 }
 
-ShowWindow() {
-    x := IniRead(iniFile, "main", "x", "")
-    y := IniRead(iniFile, "main", "y", "")
-    if (x != "" && y != "")
-        g.Show("x" x " y" y)
+ShowMainWindow() {
+    wx := IniRead(iniFile, "main", "x", "")
+    wy := IniRead(iniFile, "main", "y", "")
+    if (wx != "" && wy != "")
+        g.Show("x" wx " y" wy)
     else
         g.Show()
 }

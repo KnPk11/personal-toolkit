@@ -28,7 +28,7 @@ personal-toolkit/
 
 | Script | Current | Last Tested | Notes |
 | :--- | :--- | :--- | :--- |
-| [`web-page-scroller.ahk`](ahk-utilities/web-page-scroller.ahk) | `v2.0` | `v1.0` ([`d61ab72`](https://github.com/KnPk11/personal-toolkit/commit/d61ab72)) | New — to be tested (GUI speed slider, bi-directional wheel/page scroll, `F8` auto-clicker, stop-on-move, tray & INI persistence) |
+| [`web-page-scroller.ahk`](ahk-utilities/web-page-scroller.ahk) | `v2.1` | `v2.1` *(quick-tested)* | Quick-tested (clickable 3×2 GUI + `F6`–`F8` hotkeys, auto browser focus, speed slider, tray & INI state; `v1.0` at [`d61ab72`](https://github.com/KnPk11/personal-toolkit/commit/d61ab72)) |
 | [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.4` | `v1.3` ([`df04847`](https://github.com/KnPk11/personal-toolkit/commit/df04847)) | Unit-tested (`--dry-run`, `--two-way`, `--hash`, CLI flags; live Windows run pending) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.2` | `v1.2` | Tested (inline body CSS `url()` inlining & empty-body skip) |
@@ -38,11 +38,11 @@ personal-toolkit/
 
 ### AutoHotkey Utilities (`ahk-utilities/`)
 
-* **[`web-page-scroller.ahk`](ahk-utilities/web-page-scroller.ahk)** *(v2.0 — new, to be tested; last live-tested version `v1.0` at [`d61ab72`](https://github.com/KnPk11/personal-toolkit/commit/d61ab72), AutoHotkey v2)*: Browser-agnostic auto-scroller and *"Load more"* clicker designed for pre-loading long lazy-loaded feeds, infinite-scroll pages, and chat histories prior to offline archival (pairs well with [`combine_html.py`](web-and-media-archival/combine_html.py)). Features a compact always-on-top GUI with a 1–10 speed slider, tray integration, persistent `page-scroller.ini` settings (`.gitignore`d), and automatic stop when the user moves or clicks the mouse:
-  * **`F6` / `Shift+F6`**: Toggle Mouse Wheel Down / Wheel Up under the pointer (ideal for scrollable inner columns and chat histories).
-  * **`F7` / `Shift+F7`**: Toggle `Page Down` / `Page Up` on the focused pane.
-  * **`F8`**: Repeatedly click the button under the pointer (e.g. *"Load more"* / *"See more"*).
-  * **`Esc`** *(or pressing the active hotkey again)*: Stop immediately.
+* **[`web-page-scroller.ahk`](ahk-utilities/web-page-scroller.ahk)** *(v2.1 — quick-tested, AutoHotkey v2)*: Browser-agnostic auto-scroller and *"Load more"* clicker designed for pre-loading long lazy-loaded feeds, infinite-scroll pages, and chat histories prior to offline archival (pairs well with [`combine_html.py`](web-and-media-archival/combine_html.py)). Features a compact 3×2 clickable button GUI with automatic browser re-focusing, a 1–10 speed slider, tray integration, persistent `page-scroller.ini` settings (`.gitignore`d), and opt-in *Keep on top* and *Stop when mouse moves* toggles:
+  * **Wheel Down (`F6`) / Wheel Up (`Shift+F6`)**: Scroll continuously under the pointer (or scroll the active browser window when clicked from the GUI).
+  * **Page Down (`F7`) / Page Up (`Shift+F7`)**: Send `Page Down` / `Page Up` to the target browser window.
+  * **Auto-Click (`F8`)**: Repeatedly click the button under the pointer (e.g. *"Load more"* / *"See more"*; gives a 3-second positioning countdown when triggered via the GUI button).
+  * **Stop (`Esc`)** *(or clicking/pressing the active mode again)*: Stop immediately.
 
 ### Backup & Storage Triage (`backup-and-drift/`)
 
