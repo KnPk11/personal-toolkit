@@ -7,6 +7,8 @@ A curated collection of practical Windows, storage, media archival, and system a
 ```text
 personal-toolkit/
 ├── README.md
+├── ahk-utilities/
+│   └── web-page-scroller.ahk       # AutoHotkey v2 browser-agnostic page auto-scroller
 ├── backup-and-drift/
 │   ├── cleanup_check.py            # Archive vs live drive survivor triage tool
 │   ├── directory_drift_sync.py     # Unified pre-sync drift adviser & backup realigner
@@ -23,11 +25,16 @@ personal-toolkit/
 
 | Script | Current | Last Tested | Notes |
 | :--- | :--- | :--- | :--- |
+| [`web-page-scroller.ahk`](ahk-utilities/web-page-scroller.ahk) | `v1.0` | `v1.0` | Tested (AutoHotkey v2: `F6` wheel scroll, `F7` Page Down, `Esc` stop) |
 | [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.3` | `v1.3` | Tested (auto-sorting `_REVIEW_OUT` into `Unique_Survivors` & `Updated_Versions`) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.2` | `v1.2` | Tested (inline body CSS `url()` inlining & empty-body skip) |
 | [`Secure-SMBAccess.ps1`](windows-admin/Secure-SMBAccess.ps1) | `v2.0` | `v2.0` | Tested (RemoteAddress exposure audit & built-in SMB rule hijacking) |
 | [`Shortcut-Manager.ps1`](windows-admin/Shortcut-Manager.ps1) | `v1.0` | *New — to be tested* | Supersedes [`Repair-Shortcuts.ps1` v1.0 & `Copy-ShortcutTargets.ps1` v1.1](https://github.com/KnPk11/personal-toolkit/tree/7d74017/windows-admin) (`7d74017`) |
+
+### AutoHotkey Utilities (`ahk-utilities/`)
+
+* **[`web-page-scroller.ahk`](ahk-utilities/web-page-scroller.ahk)** *(v1.0 — tested, AutoHotkey v2)*: Lightweight browser-agnostic auto-scroller for long feeds and web pages. Press **`F6`** for continuous Mouse Wheel Down (`150 ms`), **`F7`** for continuous Page Down (`400 ms`), and **`Esc`** to stop.
 
 ### Backup & Storage Triage (`backup-and-drift/`)
 
