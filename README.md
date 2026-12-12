@@ -10,9 +10,10 @@ personal-toolkit/
 ├── ahk-utilities/
 │   └── web-page-scroller.ahk       # AutoHotkey v2 browser-agnostic page auto-scroller
 ├── backup-and-drift/
-│   ├── cleanup_check.py            # Archive vs live drive survivor triage tool
+│   ├── cleanup_check.py            # Archive vs live drive survivor triage & diff tool
 │   ├── directory_drift_sync.py     # Unified pre-sync drift adviser & backup realigner
 │   └── tests/
+│       ├── test_cleanup_check.py        # Automated unit tests for cleanup_check.py
 │       └── test_directory_drift_sync.py # Automated unit & chaos-scramble test suite
 ├── web-and-media-archival/
 │   └── combine_html.py             # Offline HTML & asset bundler / page stitcher
@@ -26,7 +27,7 @@ personal-toolkit/
 | Script | Current | Last Tested | Notes |
 | :--- | :--- | :--- | :--- |
 | [`web-page-scroller.ahk`](ahk-utilities/web-page-scroller.ahk) | `v1.0` | `v1.0` | Tested (AutoHotkey v2: `F6` wheel scroll, `F7` Page Down, `Esc` stop) |
-| [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.3` | `v1.3` | Tested (auto-sorting `_REVIEW_OUT` into `Unique_Survivors` & `Updated_Versions`) |
+| [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.4` | `v1.3` ([`df04847`](https://github.com/KnPk11/personal-toolkit/commit/df04847)) | Unit-tested (`--dry-run`, `--two-way`, `--hash`, CLI flags; live Windows run pending) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.2` | `v1.2` | Tested (inline body CSS `url()` inlining & empty-body skip) |
 | [`Secure-SMBAccess.ps1`](windows-admin/Secure-SMBAccess.ps1) | `v2.0` | `v2.0` | Tested (RemoteAddress exposure audit & built-in SMB rule hijacking) |
@@ -38,7 +39,7 @@ personal-toolkit/
 
 ### Backup & Storage Triage (`backup-and-drift/`)
 
-* **[`cleanup_check.py`](backup-and-drift/cleanup_check.py)** *(v1.3 — tested)*: Compares an archive or trash folder against a live directory using a size-first, lazy-MD5 strategy to isolate genuinely unique files before permanent deletion. Automatically creates `<Archive>/_REVIEW_OUT/` and separates non-duplicates into `Unique_Survivors` (brand-new files) and `Updated_Versions` (same filename as a live file, different content), while ignoring OS junk (`thumbs.db`, `.ds_store`, `desktop.ini`, `.lnk`) and pruning empty review folders.
+* **[`cleanup_check.py`](backup-and-drift/cleanup_check.py)** *(v1.4 — unit-tested via [`tests/test_cleanup_check.py`](backup-and-drift/tests/test_cleanup_check.py); last live-tested version `v1.3` at [`df04847`](https://github.com/KnPk11/personal-toolkit/commit/df04847))*: Compares an archive or trash folder against a live directory using a size-first, lazy-hash strategy (`md5` or `sha256`). Supports non-interactive `argparse` CLI flags (with interactive fallback), read-only **`--dry-run`** analysis, and **`--two-way`** reverse diffing (`[LIVE ONLY]`), or active triage into `<Archive>/_REVIEW_OUT/Unique_Survivors` and `Updated_Versions`.
   * **Typical Use Case (Post-Reorganisation Safety Net):** When syncing large drives after major folder reorganisations (for example, using **FreeFileSync** with versioning enabled so deleted/moved files go to a timestamped archive folder), the archive typically mixes safe-to-delete duplicates (files that were simply moved or renamed on the live drive) with files that were accidentally deleted. Running `cleanup_check.py` before purging the timestamped archive separates those true survivors into a review directory while leaving verified duplicates behind for safe deletion.
 * **[`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py)** *(v1.0 — unit-tested via [`tests/test_directory_drift_sync.py`](backup-and-drift/tests/test_directory_drift_sync.py); last live-tested standalone scripts at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift))*: Unified pre-sync CLI combining `directory_drift_analyser.py` and `automated_drift_reorg.py` (with interactive fallback if run without arguments):
   * **`advise`**: Read-only folder-level report fingerprinting directories by `(total_size, file_count)` above `--min-size-mb` to spot moved or renamed folders before syncing.
