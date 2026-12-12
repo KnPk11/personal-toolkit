@@ -28,7 +28,7 @@ personal-toolkit/
 
 | Script | Current | Last Tested | Notes |
 | :--- | :--- | :--- | :--- |
-| [`web-page-scroller.ahk`](ahk-utilities/web-page-scroller.ahk) | `v1.0` | `v1.0` | Tested (AutoHotkey v2: `F6` wheel scroll, `F7` Page Down, `Esc` stop) |
+| [`web-page-scroller.ahk`](ahk-utilities/web-page-scroller.ahk) | `v2.0` | `v1.0` ([`d61ab72`](https://github.com/KnPk11/personal-toolkit/commit/d61ab72)) | New — to be tested (GUI speed slider, bi-directional wheel/page scroll, `F8` auto-clicker, stop-on-move, tray & INI persistence) |
 | [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.4` | `v1.3` ([`df04847`](https://github.com/KnPk11/personal-toolkit/commit/df04847)) | Unit-tested (`--dry-run`, `--two-way`, `--hash`, CLI flags; live Windows run pending) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.2` | `v1.2` | Tested (inline body CSS `url()` inlining & empty-body skip) |
@@ -38,7 +38,11 @@ personal-toolkit/
 
 ### AutoHotkey Utilities (`ahk-utilities/`)
 
-* **[`web-page-scroller.ahk`](ahk-utilities/web-page-scroller.ahk)** *(v1.0 — tested, AutoHotkey v2)*: Lightweight browser-agnostic auto-scroller for long feeds and web pages. Press **`F6`** for continuous Mouse Wheel Down (`150 ms`), **`F7`** for continuous Page Down (`400 ms`), and **`Esc`** to stop.
+* **[`web-page-scroller.ahk`](ahk-utilities/web-page-scroller.ahk)** *(v2.0 — new, to be tested; last live-tested version `v1.0` at [`d61ab72`](https://github.com/KnPk11/personal-toolkit/commit/d61ab72), AutoHotkey v2)*: Browser-agnostic auto-scroller and *"Load more"* clicker designed for pre-loading long lazy-loaded feeds, infinite-scroll pages, and chat histories prior to offline archival (pairs well with [`combine_html.py`](web-and-media-archival/combine_html.py)). Features a compact always-on-top GUI with a 1–10 speed slider, tray integration, persistent `page-scroller.ini` settings (`.gitignore`d), and automatic stop when the user moves or clicks the mouse:
+  * **`F6` / `Shift+F6`**: Toggle Mouse Wheel Down / Wheel Up under the pointer (ideal for scrollable inner columns and chat histories).
+  * **`F7` / `Shift+F7`**: Toggle `Page Down` / `Page Up` on the focused pane.
+  * **`F8`**: Repeatedly click the button under the pointer (e.g. *"Load more"* / *"See more"*).
+  * **`Esc`** *(or pressing the active hotkey again)*: Stop immediately.
 
 ### Backup & Storage Triage (`backup-and-drift/`)
 
