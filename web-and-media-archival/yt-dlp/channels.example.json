@@ -1,0 +1,39 @@
+{
+  "paths": {
+    "downloads_dir": "downloads",
+    "logs_dir": "logs",
+    "yt_dlp": "bin\\yt-dlp.exe",
+    "ffmpeg": "bin\\ffmpeg-master-latest-win64-gpl-shared\\bin\\ffmpeg.exe",
+    "deno": "bin\\deno.exe",
+    "cookies_browser": "Firefox"
+  },
+  "defaults": {
+    "date_after": "20250901",
+    "date_before": "",
+    "max_downloads": 100,
+    "max_filesize": "4G",
+    "default_resolution": 1080,
+    "audio_format": "mp3",
+    "audio_quality": "0"
+  },
+  "video_sources": {
+    "1440": {
+      "Example Science Channel": "https://www.youtube.com/@ExampleScienceChannel",
+      "Example Documentary Channel": "https://www.youtube.com/@ExampleDocChannel"
+    },
+    "1080": {
+      "Example Tech Channel": "https://www.youtube.com/@ExampleTechChannel",
+      "Example Custom Archive Path": {
+        "url": "https://www.youtube.com/playlist?list=PL_EXAMPLE_PLAYLIST_ID",
+        "archive": "logs\\archives\\Example Playlist.txt"
+      }
+    },
+    "720": {
+      "Example Talk Show": "https://www.youtube.com/@ExamplePodcastChannel"
+    }
+  },
+  "audio_sources": {
+    "Example DJ Mix Series": "https://soundcloud.com/example-artist",
+    "Example Live Set Channel": "https://www.mixcloud.com/example-dj/"
+  }
+}
