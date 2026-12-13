@@ -1,12 +1,11 @@
-; Stealth Inactivity System Lock - Keyboard Edition (v1.1.2, AutoHotkey v1)
+; Stealth Inactivity System Lock - Keyboard Edition (v1.2, AutoHotkey v1)
 ; Runs silently in the background (#NoTrayIcon) and automatically arms after
-; 60 seconds of system inactivity (skipping if Windows is already locked), or
-; on demand via hotkeys:
+; an inactivity timeout (skipping if Windows is already locked), or via hotkeys:
 ;   RAlt & F9  - Arm mouse-movement guard immediately (leave monitor on)
 ;   RAlt & F10 - Power off monitor and arm mouse-movement guard immediately
 ;   RAlt & Esc - Prompt for passphrase to exit the programme
-; Once armed, nudging the mouse beyond a 75px desk-bump deadzone opens a 10s
-; password prompt (placeholder: "1234"); wrong input or timeout locks Windows.
+; Settings (Passphrase, IdleTimeoutMs, DeadzonePx) are loaded from config.ini
+; (copy config.example.ini to config.ini; falls back to safe defaults if absent).
 
 #NoEnv  ; Recommended for performance and compatibility with future AutoHotkey releases.
 ; #Warn  ; Enable warnings to assist with detecting common errors.
@@ -21,10 +20,14 @@ SetWorkingDir %A_ScriptDir%  ; Ensures a consistent starting directory.
 #SingleInstance force ; Allow only one running instance
 #NoTrayIcon ; Hide tray icon
 
+config_file = %A_ScriptDir%\config.ini
+IniRead, cfg_passphrase, %config_file%, General, Passphrase, 1234
+IniRead, idle_time, %config_file%, General, IdleTimeoutMs, 60000
+IniRead, deadzone_px, %config_file%, General, DeadzonePx, 75
+
 OnExit, exit_program ; Require passphrase verification before exiting
 
 start: ; Phase 1 - wait until system inactivity criteria are met
-idle_time = 60000 ; Inactivity threshold (ms) before entering Phase 2
 SetTimer, locker, 200
 Sleep, 1000
 locker: ; Check that Windows is not already locked
@@ -55,15 +58,15 @@ MouseGetPos, X1, Y1 ; Record initial cursor coordinates once idle threshold is e
     Loop:
     Sleep, 250
     MouseGetPos, X2, Y2 ; Re-check current cursor coordinates
-    If (X2 > X1 - 75 && X2 < X1 + 75 && Y2 > Y1 - 75 && Y2 < Y1 + 75) ; Allow minor 75px deviations (e.g. accidental desk bump)
+    If (X2 > X1 - deadzone_px && X2 < X1 + deadzone_px && Y2 > Y1 - deadzone_px && Y2 < Y1 + deadzone_px) ; Allow minor deviations (e.g. accidental desk bump)
     {
         GoTo Loop ; Keep polling while cursor stays within deadzone
     }
     Else
     {
         InputBox, password, Password, , HIDE, 200, 100, , , , 10,  ; Masked 10-second password dialogue
-        ;Input, password, T10 L4 C V, , 1234 ; Alternative: capture blind passphrase silently within T# seconds to abort lock
-        If (password = "1234") ; Matching passphrase cancels lock and resets monitoring
+        ;Input, password, T10 L16 C V, , %cfg_passphrase% ; Alternative: capture blind passphrase silently within T# seconds to abort lock
+        If (password == cfg_passphrase) ; Matching passphrase cancels lock and resets monitoring
         {
             Reload ; Restart cycle so protection continues running indefinitely
             ExitApp
@@ -105,8 +108,8 @@ Function_kill()
 
 exit_program: ; Exit handler (note: process can still be terminated via Task Manager, or via right-click Exit twice if #NoTrayIcon is disabled)
 InputBox, password, Password, , HIDE, 200, 100, , , , 5,  ; Masked 5-second password prompt
-;Input, password, T5 L4 C V, , 1234 ; Alternative blind passphrase capture
-If (password = "1234") ; Valid passphrase permits clean exit
+;Input, password, T5 L16 C V, , %cfg_passphrase% ; Alternative blind passphrase capture
+If (password == cfg_passphrase) ; Valid passphrase permits clean exit
 {
     ExitApp
 }

@@ -1,14 +1,12 @@
-; Stealth Inactivity System Lock - Mouse Edition (v1.0.1, AutoHotkey v1)
+; Stealth Inactivity System Lock - Mouse Edition (v1.1, AutoHotkey v1)
 ; Runs silently in the background (#NoTrayIcon) and automatically arms after
-; 60 seconds of system inactivity (skipping if Windows is already locked), or
-; on demand via hotkeys:
+; an inactivity timeout (skipping if Windows is already locked), or via hotkeys:
 ;   RAlt & F9  - Arm mouse-movement guard immediately (leave monitor on)
 ;   RAlt & F10 - Power off monitor and arm mouse-movement guard immediately
-;   RAlt & Esc - Prompt for passphrase to exit the programme (placeholder: "1234")
-; Once armed, nudging the mouse beyond a 75px desk-bump deadzone starts a 10s
-; lock countdown, waits 5s silently, then launches position.exe (compiled from
-; position.ahk) and requires holding the cursor on the target screen percentage
-; coordinates (placeholder: X=025%, Y=025%) for 2 seconds to flash green and abort.
+;   RAlt & Esc - Prompt for passphrase to exit the programme
+; Settings (Passphrase, IdleTimeoutMs, DeadzonePx, TargetXPercent, TargetYPercent)
+; are loaded from config.ini (copy config.example.ini to config.ini).
+; Launches position.exe if compiled, or falls back to position.ahk via AutoHotkey.
 
 #NoEnv  ; Recommended for performance and compatibility with future AutoHotkey releases.
 ; #Warn  ; Enable warnings to assist with detecting common errors.
@@ -23,10 +21,21 @@ SetWorkingDir %A_ScriptDir%  ; Ensures a consistent starting directory.
 #SingleInstance ; Allow only one running instance
 #NoTrayIcon ; Hide tray icon
 
+config_file = %A_ScriptDir%\config.ini
+IniRead, cfg_passphrase, %config_file%, General, Passphrase, 1234
+IniRead, idle_time, %config_file%, General, IdleTimeoutMs, 60000
+IniRead, deadzone_px, %config_file%, General, DeadzonePx, 75
+IniRead, XReq, %config_file%, Mouse, TargetXPercent, 25
+IniRead, YReq, %config_file%, Mouse, TargetYPercent, 25
+XReq += 0
+YReq += 0
+XReqDisplay := Format("{:03}", XReq)
+YReqDisplay := Format("{:03}", YReq)
+hud_pid := ""
+
 OnExit, exit_program ; Require passphrase verification before exiting
 
 start: ; Phase 1 - wait until system inactivity criteria are met
-idle_time = 60000 ; Inactivity threshold (ms) before entering Phase 2
 SetTimer, locker, 200
 Sleep, 1000
 locker: ; Check that Windows is not already locked
@@ -57,7 +66,7 @@ MouseGetPos, X1, Y1 ; Record initial cursor coordinates once idle threshold is e
     Loop:
     Sleep, 250
     MouseGetPos, X2, Y2 ; Re-check current cursor coordinates
-    If (X2 > X1 - 75 && X2 < X1 + 75 && Y2 > Y1 - 75 && Y2 < Y1 + 75) ; Allow minor 75px deviations (e.g. accidental desk bump)
+    If (X2 > X1 - deadzone_px && X2 < X1 + deadzone_px && Y2 > Y1 - deadzone_px && Y2 < Y1 + deadzone_px) ; Allow minor deviations (e.g. accidental desk bump)
     {
         Goto Loop ; Keep polling while cursor stays within deadzone
     }
@@ -65,9 +74,12 @@ MouseGetPos, X1, Y1 ; Record initial cursor coordinates once idle threshold is e
     {
         SetTimer, lock, 10000 ; Schedule workstation lock in 10 seconds
         Sleep, 5000
-        Try ; Guard in case the compiled coordinate HUD helper is absent
+        Try ; Launch compiled position.exe if present, otherwise run position.ahk directly
         {
-            Run "%A_ScriptDir%\position.exe" ; Launch floating cursor-coordinate percentage HUD
+            If FileExist(A_ScriptDir . "\position.exe")
+                Run "%A_ScriptDir%\position.exe", , , hud_pid
+            Else If FileExist(A_ScriptDir . "\position.ahk")
+                Run "%A_AhkPath%" "%A_ScriptDir%\position.ahk", , , hud_pid
         }
         GoTo security ; Check whether cursor matches target disarm coordinates
     }
@@ -75,9 +87,6 @@ MouseGetPos, X1, Y1 ; Record initial cursor coordinates once idle threshold is e
 
 ; Target cursor screen percentage coordinates (step of 5) required to cancel lock
 security:
-XReq := 025 ; Target X percentage
-YReq := 025 ; Target Y percentage
-
 CoordMode, Mouse, Screen ; Use full-screen coordinates
 SysGet, Mon1, Monitor, 1 ; Retrieve primary monitor bounds
 
@@ -119,12 +128,12 @@ xOffset := (count * 5)
 If (mXP4 = XReq && mYP4 = YReq) ; Cursor remained on target coordinates after hold delay
 {
     SetTimer, lock, off ; Cancel pending workstation lock timer
-    Process, Close, position.exe ; Close red HUD helper before showing green confirmation HUD
+    close_hud() ; Close red HUD helper before showing green confirmation HUD
     Sleep, 100
     Gui, -Caption +ToolWindow +AlwaysOnTop +LastFound ; Create green confirmation HUD
     Gui, Margin, 1, 1
     Gui, Font, cGreen
-    Gui, Add, Text, vDar, x:%XReq%`%    y:%YReq%`%
+    Gui, Add, Text, vDar, x:%XReqDisplay%`%    y:%YReqDisplay%`%
     Gui, Show, , moving_GUI
     If (mXP4 = 100 && mYP4 = 100) ; Bottom-right corner: shift HUD up and left
     {
@@ -163,7 +172,7 @@ Else
 lock: ; Workstation lock routine
 SetTimer, lock, off
 Gui Destroy
-Process, Close, position.exe
+close_hud()
 DllCall("LockWorkStation")
 Reload ; Restart cycle so protection continues running after unlock
 ExitApp
@@ -194,12 +203,23 @@ Function_kill()
     ExitApp ; Jumps to OnExit handler (exit_program) for passphrase check
 }
 
+close_hud()
+{
+    Global hud_pid
+    If (hud_pid)
+    {
+        Process, Close, %hud_pid%
+        hud_pid := ""
+    }
+    Process, Close, position.exe
+}
+
 exit_program: ; Exit handler (note: process can still be terminated via Task Manager, or via right-click Exit twice if #NoTrayIcon is disabled)
 InputBox, password, Password, , HIDE, 200, 100, , , , 5,  ; Masked 5-second password prompt
-;Input, password, T5 L4 C V, , 1234 ; Alternative blind passphrase capture
-If (password = "1234") ; Valid passphrase closes companion HUD and exits cleanly
+;Input, password, T5 L16 C V, , %cfg_passphrase% ; Alternative blind passphrase capture
+If (password == cfg_passphrase) ; Valid passphrase closes companion HUD and exits cleanly
 {
-    Process, Close, position.exe
+    close_hud()
     ExitApp
 }
 Else

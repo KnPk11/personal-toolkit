@@ -11,8 +11,10 @@ desktop.ini
 
 # Secrets, environment & personal configs
 *.env
+!*.example.env
 *.secret
 *.ini
+!*.example.ini
 secrets/
 trusted-ips.json
 channels.yaml
