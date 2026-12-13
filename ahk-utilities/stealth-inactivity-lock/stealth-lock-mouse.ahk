@@ -1,11 +1,25 @@
-; Stealth Inactivity System Lock - Mouse Edition (v0.7 Beta, AutoHotkey v1)
+; Stealth Inactivity System Lock - Mouse Edition (v0.8 Beta, AutoHotkey v1)
 ; Arms via backtick (`) and ignores minor 50px desk bumps.
-; Once the cursor moves beyond the 50px deadzone, a floating red percentage HUD
-; follows the cursor for 7 seconds: holding the cursor on the target screen
-; percentage coordinates (placeholder: X=25%, Y=25%) for 1 second flashes green
-; and disarms the lock; otherwise Windows locks the workstation.
+; Extracts the floating red percentage HUD into an external helper module
+; (position.ahk, compiled alongside this script as position.exe) so the HUD
+; continues tracking smoothly during the 2-second target hold verification
+; (placeholder target: X=25%, Y=25%) within a 9-second lock countdown.
 
+#NoEnv  ; Recommended for performance and compatibility with future AutoHotkey releases.
+; #Warn  ; Enable warnings to assist with detecting common errors.
+SendMode Input  ; Recommended for new scripts due to its superior speed and reliability.
+SetWorkingDir %A_ScriptDir%  ; Ensures a consistent starting directory.
+
+; TODO
+; - Find stronger protection when compiling the script
+; - Allow initiating the programme either via hotkey or automatically after an idle timeout
+; - Prevent automatic Windows lock/sleep while the script is active
+
+#Persistent
 #SingleInstance
+;#NoTrayIcon
+
+OnExit, close_position
 
 `::
 wait:
@@ -29,16 +43,14 @@ systemwait:
         {
             MouseGetPos, X2, Y2
             If (X2 > X1 - 50 && X2 < X1 + 50 && Y2 > Y1 - 50 && Y2 < Y1 + 50) ; Compare current coordinates against initial position (50px tolerance)
-            ;or if (X2 > X1 - 11 && Y2 < Y1 + 11) ; quadrant 3
-            ;or if (X2 < X1 + 11 && Y2 < Y1 + 11) ; quadrant 4
-            ;or if (X2 < X1 + 11 && Y2 > Y1 - 11) ; quadrant 1
-            ;or if (X2 > X1 - 11 && Y2 > Y1 - 11) ; quadrant 2
             {
                 Goto start2 ; Keep polling while cursor remains within deadzone
             }
             Else
             {
                 SetTimer, systemwait, off
+                SetTimer, lock, 9000
+                Run "%A_ScriptDir%\position.exe"
                 Goto security
             }
         }
@@ -48,22 +60,8 @@ systemwait:
 security:
 XReq := 25 ; Target X screen percentage (step of 5)
 YReq := 25 ; Target Y screen percentage (step of 5)
-
-n = 1
 CoordMode, Mouse, Screen
 SysGet, Mon1, Monitor, 1
-; MsgBox, Left: %Mon1Left% -- Top: %Mon1Top% -- Right: %Mon1Right% -- Bottom %Mon1Bottom%.
-Gui, -Caption +ToolWindow +AlwaysOnTop +LastFound
-Gui, Margin, 1, 1
-Gui, Font, cRed
-Gui, Add, Text, vVar, x:0000   y:0000
-Gui, Show, , movinggui
-MouseClick
-;SetTimer, reading, 200
-SetTimer, lock, 7000
-SetTimer, watchcursor, 1
-
-WatchCursor:
 MouseGetPos, nX, nY
 nXP := (nX / Mon1Right * 10 * 2)
 nYP := (nY / Mon1Bottom * 10 * 2)
@@ -73,46 +71,17 @@ nXP4 := Round(nXP3, 0)
 nYP2 := Floor(nYP)
 nYP3 := nYP2 * 10 / 2
 nYP4 := Round(nYP3, 0)
-GuiControl,, Var, x:%nXP4%`%   y:%nYP4%`%
-RegExReplace(nXP4, "\d", "", count)
-xOffset := (count * 5)
 If (nXP4 = XReq && nYP4 = YReq)
 {
-    Goto reading
-}
-If (nXP4 >= 95 && nYP4 >= 95)
-{
-    WinMove, movinggui, , nX - 55 - xOffset, nY - 20
-    Goto watchcursor
-}
-IfLess, nXP4, 5
-{
-    WinMove, movinggui, , nX + 5 - xOffset, nY + 20
-    Goto watchcursor
-}
-IfGreaterOrEqual, nXP4, 95
-{
-    WinMove, movinggui, , nX - 55 - xOffset, nY + 20
-    Goto watchcursor
-}
-IfGreaterOrEqual, nYP4, 95
-{
-    WinMove, movinggui, , nX - 22 - xOffset, nY - 20
-    Goto watchcursor
-}
-IfLess, nYP4, 5
-{
-    WinMove, movinggui, , nX - 14 - xOffset, nY + 20
-    Goto watchcursor
+    Goto reading2
 }
 Else
 {
-    WinMove, movinggui, , nX - 14 - xOffset, nY + 20
-    Goto watchcursor
+    Goto security
 }
 
-reading:
-Sleep, 1000
+reading2:
+Sleep, 2000
 SetTimer, lock, off
 MouseGetPos, xX, yY
 xXP := (xX / Mon1Right * 10 * 2)
@@ -123,19 +92,41 @@ xXP4 := Round(xXP3, 0)
 yYP2 := Floor(yYP)
 yYP3 := yYP2 * 10 / 2
 yYP4 := Round(yYP3, 0)
+RegExReplace(nXP4, "\d", "", count)
+xOffset := (count * 5)
 If (xXP4 = XReq && yYP4 = YReq)
 {
-    SetTimer, watchcursor, off
-    Gui Destroy
-    CoordMode, Mouse, Screen
-    SysGet, Mon1, Monitor, 1
+    Process, Close, position.exe
+    Sleep, 100
     Gui, -Caption +ToolWindow +AlwaysOnTop +LastFound
     Gui, Margin, 1, 1
     Gui, Font, cGreen
-    Gui, Add, Text, vDar, %XReq%`%   %YReq%`%
+    Gui, Add, Text, vDar, x:%XReq%`%   y:%YReq%`%
     Gui, Show, , movinggui2
-    SetTimer, watchcursor, off
-    WinMove, movinggui, , nX - 10 - xOffset, nY - 15
+    If (xXP4 >= 95 && yYP4 >= 95)
+    {
+        WinMove, movinggui, , xX - 55 - xOffset, yY - 20
+    }
+    IfLess, xXP4, 5
+    {
+        WinMove, movinggui, , xX + 5 - xOffset, yY + 20
+    }
+    IfGreaterOrEqual, xXP4, 95
+    {
+        WinMove, movinggui, , xX - 55 - xOffset, yY + 20
+    }
+    IfGreaterOrEqual, yYP4, 95
+    {
+        WinMove, movinggui, , xX - 22 - xOffset, yY - 20
+    }
+    IfLess, yYP4, 5
+    {
+        WinMove, movinggui, , xX - 14 - xOffset, yY + 20
+    }
+    Else
+    {
+        WinMove, movinggui, , xX - 14 - xOffset, yY + 20
+    }
     Sleep, 1000
     Gui Destroy
     Reload
@@ -143,10 +134,17 @@ If (xXP4 = XReq && yYP4 = YReq)
 }
 Else
 {
-    Goto WatchCursor
+    Goto security
 }
 
 lock:
+Process, Close, position.exe
 DllCall("LockWorkStation")
 Reload
 ExitApp
+
+close_position:
+{
+    Process, Close, position.exe
+    ExitApp
+}
