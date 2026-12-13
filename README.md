@@ -24,6 +24,7 @@ personal-toolkit/
 │   ├── combine_html.py             # Offline HTML & asset bundler / page stitcher
 │   └── yt-dlp/
 │       ├── Save-SoundCloudChannels.ps1 # Audio-only MP3 SoundCloud channel archiver (Windows)
+│       ├── Save-UrlBatch.ps1           # Ad-hoc 1080p URL batch downloader (Windows)
 │       └── Save-YouTubeChannels.ps1    # Tiered 1440p/1080p/720p YouTube channel archiver (Windows)
 └── windows-admin/
     ├── Secure-AIServers.ps1        # Windows Firewall IP-restricted rules for local AI backends
@@ -43,6 +44,7 @@ personal-toolkit/
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.2` | `v1.2` | Tested (inline body CSS `url()` inlining & empty-body skip) |
 | [`Save-SoundCloudChannels.ps1`](web-and-media-archival/yt-dlp/Save-SoundCloudChannels.ps1) | `v2.0` | `v2.0` | Tested (audio-only MP3 SoundCloud archiver with artwork, metadata, info JSON & archive logs) |
+| [`Save-UrlBatch.ps1`](web-and-media-archival/yt-dlp/Save-UrlBatch.ps1) | `v2.0` | `v2.0` | Tested (ad-hoc 1080p URL batch downloader with higher rate limit & Deno EJS) |
 | [`Save-YouTubeChannels.ps1`](web-and-media-archival/yt-dlp/Save-YouTubeChannels.ps1) | `v2.0` | `v2.0` | Tested (tiered 1440p/1080p/720p YouTube archiver with `--break-on-existing`, jitter & Deno EJS) |
 | [`Secure-AIServers.ps1`](windows-admin/Secure-AIServers.ps1) | `v1.0` | `v1.0` | Tested (Windows Firewall IP-restricted inbound rules for ComfyUI & LM Studio) |
 | [`Secure-SMBAccess.ps1`](windows-admin/Secure-SMBAccess.ps1) | `v2.1` | `v2.0` ([`44bf070`](https://github.com/KnPk11/personal-toolkit/commit/44bf070)) | New — to be tested (external `trusted-ips.json` config, `-Mode Status/Secure/Standard`, `-WhatIf`) |
@@ -77,6 +79,7 @@ personal-toolkit/
 
 * **[`combine_html.py`](web-and-media-archival/combine_html.py)** *(v1.2 — tested)*: Converts saved `"Webpage, Complete"` dumps (`_files`, `_data`, or `" files"`) into self-contained standalone HTML files and stitches multi-page local HTML websites into a single portable document—inlining local CSS, inline body `url(...)` references, and base64-encoded images while preserving external stylesheet links and skipping embedded iframe targets and empty-body files.
 * **[`yt-dlp/Save-SoundCloudChannels.ps1`](web-and-media-archival/yt-dlp/Save-SoundCloudChannels.ps1)** *(v2.0 — tested)*: Audio-only Windows PowerShell `yt-dlp` wrapper for SoundCloud channels and playlists—extracts highest-quality MP3 (`--audio-quality 0`) with embedded artwork, metadata, `.info.json` sidecars, and per-source `--download-archive` tracking.
+* **[`yt-dlp/Save-UrlBatch.ps1`](web-and-media-archival/yt-dlp/Save-UrlBatch.ps1)** *(v2.0 — tested)*: Ad-hoc Windows PowerShell `yt-dlp` batch downloader for one-off video or playlist URLs at up to `1080p` MP4 with faster jitter (`2–10 s`), higher throughput cap (`25M`), embedded thumbnails/chapters/metadata, Firefox cookies, and portable `bin\deno.exe` (`ejs:github`) challenge solving.
 * **[`yt-dlp/Save-YouTubeChannels.ps1`](web-and-media-archival/yt-dlp/Save-YouTubeChannels.ps1)** *(v2.0 — tested)*: Portable Windows PowerShell `yt-dlp` wrapper for incremental YouTube channel archival across `1440p`, `1080p`, and `720p` resolution tiers. Uses per-channel `--download-archive` files paired with `--break-on-existing`, anti-throttle sleep/rate limits, embedded thumbnails/chapters/metadata, Firefox cookies, and portable `bin\deno.exe` (`ejs:github`) challenge solving.
 
 ### Windows Administration (`windows-admin/`)
