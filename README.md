@@ -9,7 +9,7 @@ personal-toolkit/
 ├── README.md
 ├── ahk-utilities/
 │   ├── stealth-inactivity-lock/
-│   │   └── stealth-lock.ahk        # AutoHotkey v1 stealth movement-triggered workstation lock
+│   │   └── stealth-lock-keyboard.ahk # AutoHotkey v1 stealth movement-triggered keyboard lock
 │   └── web-page-scroller.ahk       # AutoHotkey v2 browser-agnostic page auto-scroller
 ├── backup-and-drift/
 │   ├── cleanup_check.py            # Archive vs live drive survivor triage & diff tool
@@ -30,7 +30,7 @@ personal-toolkit/
 
 | Script | Current | Last Tested | Notes |
 | :--- | :--- | :--- | :--- |
-| [`stealth-lock.ahk`](ahk-utilities/stealth-inactivity-lock/stealth-lock.ahk) | `v1.0` | `v1.0` | Tested (AutoHotkey v1: monitor-off mouse guard + blind passphrase) |
+| [`stealth-lock-keyboard.ahk`](ahk-utilities/stealth-inactivity-lock/stealth-lock-keyboard.ahk) | `v1.0` | `v1.0` | Tested (AutoHotkey v1: monitor-off guard, 50px bump deadzone + blind passphrase) |
 | [`web-page-scroller.ahk`](ahk-utilities/web-page-scroller.ahk) | `v2.1` | `v2.1` *(quick-tested)* | Quick-tested (clickable 3×2 GUI + `F6`–`F8` hotkeys, auto browser focus, speed slider, tray & INI state; `v1.0` at [`d61ab72`](https://github.com/KnPk11/personal-toolkit/commit/d61ab72)) |
 | [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.4` | `v1.3` ([`df04847`](https://github.com/KnPk11/personal-toolkit/commit/df04847)) | Unit-tested (`--dry-run`, `--two-way`, `--hash`, CLI flags; live Windows run pending) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
@@ -41,7 +41,7 @@ personal-toolkit/
 
 ### AutoHotkey Utilities (`ahk-utilities/`)
 
-* **[`stealth-inactivity-lock/stealth-lock.ahk`](ahk-utilities/stealth-inactivity-lock/stealth-lock.ahk)** *(v1.0 — tested, AutoHotkey v1)*: Novelty anti-snooping lock for unattended laptops. Pressing **`` ` ``** powers off the monitor (`SC_MONITORPOWER`) and begins polling cursor coordinates once idle; as soon as the mouse moves, a silent 10-second blind-typing window runs—locking Windows (`LockWorkStation`) unless the passphrase is typed in time. *(Intended as a lightweight anti-snooping deterrent rather than hardened security.)*
+* **[`stealth-inactivity-lock/stealth-lock-keyboard.ahk`](ahk-utilities/stealth-inactivity-lock/stealth-lock-keyboard.ahk)** *(v1.0 — tested, AutoHotkey v1)*: Novelty anti-snooping lock for unattended laptops (Keyboard edition). Pressing **`` ` ``** powers off the monitor (`SC_MONITORPOWER`) and monitors cursor coordinates with a `±50 px` desk-bump deadzone once idle; moving the mouse beyond the deadzone opens a silent 10-second blind-typing window that locks Windows (`LockWorkStation`) unless the passphrase is entered. *(Intended as a lightweight anti-snooping deterrent rather than hardened security.)*
 * **[`web-page-scroller.ahk`](ahk-utilities/web-page-scroller.ahk)** *(v2.1 — quick-tested, AutoHotkey v2)*: Browser-agnostic auto-scroller and *"Load more"* clicker designed for pre-loading long lazy-loaded feeds, infinite-scroll pages, and chat histories prior to offline archival (pairs well with [`combine_html.py`](web-and-media-archival/combine_html.py)). Features a compact 3×2 clickable button GUI with automatic browser re-focusing, a 1–10 speed slider, tray integration, persistent `page-scroller.ini` settings (`.gitignore`d), and opt-in *Keep on top* and *Stop when mouse moves* toggles:
   * **Wheel Down (`F6`) / Wheel Up (`Shift+F6`)**: Scroll continuously under the pointer (or scroll the active browser window when clicked from the GUI).
   * **Page Down (`F7`) / Page Up (`Shift+F7`)**: Send `Page Down` / `Page Up` to the target browser window.

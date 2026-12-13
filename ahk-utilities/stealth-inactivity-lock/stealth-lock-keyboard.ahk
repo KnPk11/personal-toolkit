@@ -1,7 +1,7 @@
-; Stealth Inactivity System Lock (v1.0 - Initial Prototype, AutoHotkey v1)
-; Arms via backtick (`), powers off the monitor, and waits for mouse movement.
-; Once the cursor moves, the user has 10 seconds to type a blind passphrase
-; (placeholder: "1234") before Windows locks the workstation.
+; Stealth Inactivity System Lock - Keyboard Edition (v1.0, AutoHotkey v1)
+; Arms via backtick (`), powers off the monitor, and ignores minor 50px desk bumps.
+; Once the cursor moves beyond the 50px deadzone, the user has 10 seconds to type
+; a blind passphrase (placeholder: "1234") before Windows locks the workstation.
 
 #NoEnv  ; Recommended for performance and compatibility with future AutoHotkey releases.
 ; #Warn  ; Enable warnings to assist with detecting common errors.
@@ -9,11 +9,11 @@ SendMode Input  ; Recommended for new scripts due to its superior speed and reli
 SetWorkingDir %A_ScriptDir%  ; Ensures a consistent starting directory.
 
 ; TODO
-; - Ignore minor mouse deviations so small bumps (e.g. knocking the desk corner) do not trigger a lock
-; - Add option to cancel lock by holding the cursor in a target screen region (percentage-based for different resolutions)
 ; - Find stronger protection when compiling the script
-; - Hide the system tray icon
-; - Display cursor coordinates briefly during the unlock window
+; - Allow initiating the guard either via hotkey or automatically after an idle timeout
+
+#Persistent
+;#NoTrayIcon
 
 `::function_guard()
 
@@ -29,9 +29,9 @@ function_guard()
         MouseGetPos, X1, Y1 ; Record initial cursor coordinates
         Sleep, 250
         MouseGetPos, X2, Y2
-        If (X1 == X2 && Y1 == Y2) ; Compare current coordinates against initial position
+        If (X2 > X1 - 50 && X2 < X1 + 50 && Y2 > Y1 - 50 && Y2 < Y1 + 50) ; Compare current coordinates against initial position (50px tolerance)
         {
-            Goto loop ; Keep polling while cursor remains stationary
+            Goto loop ; Keep polling while cursor remains within deadzone
         }
         Else
         {
