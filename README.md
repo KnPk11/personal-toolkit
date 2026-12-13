@@ -21,7 +21,9 @@ personal-toolkit/
 │       ├── test_cleanup_check.py        # Automated unit tests for cleanup_check.py
 │       └── test_directory_drift_sync.py # Automated unit & chaos-scramble test suite
 ├── web-and-media-archival/
-│   └── combine_html.py             # Offline HTML & asset bundler / page stitcher
+│   ├── combine_html.py             # Offline HTML & asset bundler / page stitcher
+│   └── yt-dlp/
+│       └── Save-YouTubeChannels.ps1 # Tiered 1440p/1080p/720p YouTube channel archiver (Windows)
 └── windows-admin/
     ├── Secure-AIServers.ps1        # Windows Firewall IP-restricted rules for local AI backends
     ├── Secure-SMBAccess.ps1        # Windows Firewall Port 445 audit & IP-allowlist toggle
@@ -39,6 +41,7 @@ personal-toolkit/
 | [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.4` | `v1.3` ([`df04847`](https://github.com/KnPk11/personal-toolkit/commit/df04847)) | Unit-tested (`--dry-run`, `--two-way`, `--hash`, CLI flags; live Windows run pending) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.2` | `v1.2` | Tested (inline body CSS `url()` inlining & empty-body skip) |
+| [`Save-YouTubeChannels.ps1`](web-and-media-archival/yt-dlp/Save-YouTubeChannels.ps1) | `v2.0` | `v2.0` | Tested (tiered 1440p/1080p/720p YouTube archiver with `--break-on-existing`, jitter & Deno EJS) |
 | [`Secure-AIServers.ps1`](windows-admin/Secure-AIServers.ps1) | `v1.0` | `v1.0` | Tested (Windows Firewall IP-restricted inbound rules for ComfyUI & LM Studio) |
 | [`Secure-SMBAccess.ps1`](windows-admin/Secure-SMBAccess.ps1) | `v2.1` | `v2.0` ([`44bf070`](https://github.com/KnPk11/personal-toolkit/commit/44bf070)) | New — to be tested (external `trusted-ips.json` config, `-Mode Status/Secure/Standard`, `-WhatIf`) |
 | [`Shortcut-Manager.ps1`](windows-admin/Shortcut-Manager.ps1) | `v1.0` | *New — to be tested* | Supersedes [`Repair-Shortcuts.ps1` v1.0 & `Copy-ShortcutTargets.ps1` v1.1](https://github.com/KnPk11/personal-toolkit/tree/7d74017/windows-admin) (`7d74017`) |
@@ -71,6 +74,7 @@ personal-toolkit/
 ### Web & Media Archival (`web-and-media-archival/`)
 
 * **[`combine_html.py`](web-and-media-archival/combine_html.py)** *(v1.2 — tested)*: Converts saved `"Webpage, Complete"` dumps (`_files`, `_data`, or `" files"`) into self-contained standalone HTML files and stitches multi-page local HTML websites into a single portable document—inlining local CSS, inline body `url(...)` references, and base64-encoded images while preserving external stylesheet links and skipping embedded iframe targets and empty-body files.
+* **[`yt-dlp/Save-YouTubeChannels.ps1`](web-and-media-archival/yt-dlp/Save-YouTubeChannels.ps1)** *(v2.0 — tested)*: Portable Windows PowerShell `yt-dlp` wrapper for incremental YouTube channel archival across `1440p`, `1080p`, and `720p` resolution tiers. Uses per-channel `--download-archive` files paired with `--break-on-existing`, anti-throttle sleep/rate limits, embedded thumbnails/chapters/metadata, Firefox cookies, and portable `bin\deno.exe` (`ejs:github`) challenge solving.
 
 ### Windows Administration (`windows-admin/`)
 
