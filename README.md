@@ -26,6 +26,7 @@ personal-toolkit/
 │       ├── Save-MediaArchive.ps1   # Unified config-driven yt-dlp video/audio/URL archiver
 │       └── channels.example.json   # Template video/audio subscription & path config
 └── windows-admin/
+    ├── Quarantine-MacOSJunk.ps1    # Reversible .DS_Store / AppleDouble / Thumbs.db quarantine tool
     ├── Secure-AIServers.ps1        # Windows Firewall IP-restricted rules for local AI backends
     ├── Secure-SMBAccess.ps1        # Windows Firewall Port 445 audit & IP-allowlist toggle
     ├── Shortcut-Manager.ps1        # Unified audit / repair / export tool for shortcut collections
@@ -43,6 +44,7 @@ personal-toolkit/
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.2` | `v1.2` | Tested (inline body CSS `url()` inlining & empty-body skip) |
 | [`Save-MediaArchive.ps1`](web-and-media-archival/yt-dlp/Save-MediaArchive.ps1) | `v1.0` | *New — to be tested* | Supersedes [`Save-YouTubeChannels.ps1`, `Save-SoundCloudChannels.ps1` & `Save-UrlBatch.ps1` v2.0](https://github.com/KnPk11/personal-toolkit/tree/33e6a96/web-and-media-archival/yt-dlp) (`33e6a96`) |
+| [`Quarantine-MacOSJunk.ps1`](windows-admin/Quarantine-MacOSJunk.ps1) | `v1.0` | `v1.0` | Tested (reversible `.junk_quarantine` mover for `.DS_Store`, `._*`, `Thumbs.db` with `.obsidian` protection & `-WhatIf`) |
 | [`Secure-AIServers.ps1`](windows-admin/Secure-AIServers.ps1) | `v1.0` | `v1.0` | Tested (Windows Firewall IP-restricted inbound rules for ComfyUI & LM Studio) |
 | [`Secure-SMBAccess.ps1`](windows-admin/Secure-SMBAccess.ps1) | `v2.1` | `v2.0` ([`44bf070`](https://github.com/KnPk11/personal-toolkit/commit/44bf070)) | New — to be tested (external `trusted-ips.json` config, `-Mode Status/Secure/Standard`, `-WhatIf`) |
 | [`Shortcut-Manager.ps1`](windows-admin/Shortcut-Manager.ps1) | `v1.0` | *New — to be tested* | Supersedes [`Repair-Shortcuts.ps1` v1.0 & `Copy-ShortcutTargets.ps1` v1.1](https://github.com/KnPk11/personal-toolkit/tree/7d74017/windows-admin) (`7d74017`) |
@@ -89,6 +91,7 @@ personal-toolkit/
 
 ### Windows Administration (`windows-admin/`)
 
+* **[`Quarantine-MacOSJunk.ps1`](windows-admin/Quarantine-MacOSJunk.ps1)** *(v1.0 — tested)*: Non-destructive PowerShell cleanup utility for shared drives and Obsidian vaults touched by macOS and Windows. Instead of permanently deleting `.DS_Store`, `._*` (AppleDouble), `.Spotlight-V100`, `__MACOSX`, or `Thumbs.db` files, moves them into a timestamped `.junk_quarantine\<timestamp>` folder with an `original_paths.log` audit trail while excluding `.obsidian\` directories, blocking root paths, and supporting `-WhatIf` previews.
 * **[`Secure-AIServers.ps1`](windows-admin/Secure-AIServers.ps1)** *(v1.0 — tested)*: Elevated PowerShell helper for split-host local AI setups (such as a Windows GPU workstation serving backends to an Open WebUI server). Creates inbound TCP Windows Firewall rules allowing **ComfyUI** (`8188`) and **LM Studio** (`1234`) strictly from a designated LAN server IP.
 * **[`Secure-SMBAccess.ps1`](windows-admin/Secure-SMBAccess.ps1)** *(v2.1 — new, to be tested; last live-tested version `v2.0` at [`44bf070`](https://github.com/KnPk11/personal-toolkit/commit/44bf070))*: PowerShell utility that audits active inbound Windows Firewall Port 445 (SMB) exposure and enforces a strict IP/CIDR allowlist loaded from an external `trusted-ips.json` config (copy [`trusted-ips.example.json`](windows-admin/trusted-ips.example.json) to `trusted-ips.json`, which is `.gitignore`d so private LAN/VPN topology stays out of Git). Validates all IP/CIDR entries with lockout protection before modifying rules, supports non-interactive CLI modes (`-Mode Status | Secure | Standard`), `-WhatIf` dry runs, and an interactive menu fallback:
 
