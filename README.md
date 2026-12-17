@@ -26,6 +26,7 @@ personal-toolkit/
 │       ├── Save-MediaArchive.ps1   # Unified config-driven yt-dlp video/audio/URL archiver
 │       └── channels.example.json   # Template video/audio subscription & path config
 └── windows-admin/
+    ├── Optimize-PhotoArchive.ps1   # Recursive Thumbs.db remover & lowercase extension standardiser
     ├── Quarantine-MacOSJunk.ps1    # Reversible .DS_Store / AppleDouble / Thumbs.db quarantine tool
     ├── Rename-MediaFiles.ps1       # Camera (PXL_/IMG_/VID_) & game/capture screenshot batch renamer
     ├── Secure-AIServers.ps1        # Windows Firewall IP-restricted rules for local AI backends
@@ -45,6 +46,7 @@ personal-toolkit/
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.2` | `v1.2` | Tested (inline body CSS `url()` inlining & empty-body skip) |
 | [`Save-MediaArchive.ps1`](web-and-media-archival/yt-dlp/Save-MediaArchive.ps1) | `v1.0` | *New — to be tested* | Supersedes [`Save-YouTubeChannels.ps1`, `Save-SoundCloudChannels.ps1` & `Save-UrlBatch.ps1` v2.0](https://github.com/KnPk11/personal-toolkit/tree/33e6a96/web-and-media-archival/yt-dlp) (`33e6a96`) |
+| [`Optimize-PhotoArchive.ps1`](windows-admin/Optimize-PhotoArchive.ps1) | `v1.0` | `v1.0` | Tested (recursively deletes `Thumbs.db` caches and standardises uppercase file extensions to lowercase) |
 | [`Quarantine-MacOSJunk.ps1`](windows-admin/Quarantine-MacOSJunk.ps1) | `v1.1` | `v1.0` ([`79f9d4c`](https://github.com/KnPk11/personal-toolkit/commit/79f9d4c)) | New — to be tested (single-pass scan, explicit root/system guardrail, `-LiteralPath` & `.junk_quarantine` exclusion) |
 | [`Rename-MediaFiles.ps1`](windows-admin/Rename-MediaFiles.ps1) | `v1.1` | `v1.1` | Tested (normalises `PXL_`/`IMG_`/`VID_` camera media with optional ms, `.NIGHT`/`.MP` & `<App>_YYYY-MM-DD_..._WxH` screenshots) |
 | [`Secure-AIServers.ps1`](windows-admin/Secure-AIServers.ps1) | `v1.0` | `v1.0` | Tested (Windows Firewall IP-restricted inbound rules for ComfyUI & LM Studio) |
@@ -93,6 +95,7 @@ personal-toolkit/
 
 ### Windows Administration (`windows-admin/`)
 
+* **[`Optimize-PhotoArchive.ps1`](windows-admin/Optimize-PhotoArchive.ps1)** *(v1.0 — tested)*: Interactive PowerShell maintenance utility for photo and media archives—recursively removes legacy `Thumbs.db` files, standardises uppercase file extensions (e.g. `.JPG`, `.MOV`) to lowercase, or performs both passes together.
 * **[`Quarantine-MacOSJunk.ps1`](windows-admin/Quarantine-MacOSJunk.ps1)** *(v1.1 — new, to be tested; last live-tested version `v1.0` at [`79f9d4c`](https://github.com/KnPk11/personal-toolkit/commit/79f9d4c))*: Non-destructive PowerShell cleanup utility for shared drives and Obsidian vaults touched by macOS and Windows. Performs a single-pass recursive scan for `.DS_Store`, `._*` (AppleDouble), `.Spotlight-V100`, `__MACOSX`, and `Thumbs.db` files—excluding `.obsidian\` and `.junk_quarantine\` directories—and moves matches into a timestamped `.junk_quarantine\<timestamp>` folder (created lazily) with an `original_paths.log` audit trail, drive/UNC/system-root guardrails, `-LiteralPath` bracket safety, and `-WhatIf` previews.
 * **[`Rename-MediaFiles.ps1`](windows-admin/Rename-MediaFiles.ps1)** *(v1.1 — tested)*: Interactive PowerShell batch renamer that normalises Google Pixel and camera photo/video filenames (`PXL_`, `IMG_`, and `VID_` with optional milliseconds and `.NIGHT` / `.MP` suffixes into `YYYY-MM-DD - HHMMSS[-mmm]`) as well as resolution-tagged game/capture screenshots (`<App>_YYYY-MM-DD_HH-MM-SS.mmm_<Width>x<Height>` into `YYYY-MM-DD HH-MM-SS.mmm (WxH)`).
 * **[`Secure-AIServers.ps1`](windows-admin/Secure-AIServers.ps1)** *(v1.0 — tested)*: Elevated PowerShell helper for split-host local AI setups (such as a Windows GPU workstation serving backends to an Open WebUI server). Creates inbound TCP Windows Firewall rules allowing **ComfyUI** (`8188`) and **LM Studio** (`1234`) strictly from a designated LAN server IP.
