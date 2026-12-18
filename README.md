@@ -22,7 +22,9 @@ personal-toolkit/
 │       └── test_directory_drift_sync.py # Automated unit & chaos-scramble test suite
 ├── web-and-media-archival/
 │   ├── combine_html.py             # Offline HTML & asset bundler / page stitcher
-│   ├── file_sampler.py             # Stratified random media sampler across video/images/audio
+│   ├── file_sampler.py             # Media harvester & stratified random file sampler
+│   ├── tests/
+│   │   └── test_file_sampler.py    # Automated unit tests for file_sampler.py
 │   └── yt-dlp/
 │       ├── Save-MediaArchive.ps1   # Unified config-driven yt-dlp video/audio/URL archiver
 │       └── channels.example.json   # Template video/audio subscription & path config
@@ -45,7 +47,7 @@ personal-toolkit/
 | [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.4` | `v1.3` ([`df04847`](https://github.com/KnPk11/personal-toolkit/commit/df04847)) | Unit-tested (`--dry-run`, `--two-way`, `--hash`, CLI flags; live Windows run pending) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.2` | `v1.2` | Tested (inline body CSS `url()` inlining & empty-body skip) |
-| [`file_sampler.py`](web-and-media-archival/file_sampler.py) | `v1.0` | `v1.0` | Tested (stratified random media sampler by category with flat/tree collision-safe copying) |
+| [`file_sampler.py`](web-and-media-archival/file_sampler.py) | `v2.0` | `v1.0` ([`f176a6a`](https://github.com/KnPk11/personal-toolkit/commit/f176a6a)) | Unit-tested (`harvest` `--all` & `sample` modes, OS/icon noise filters, hash-aware collision dedupe & `--dry-run`) |
 | [`Save-MediaArchive.ps1`](web-and-media-archival/yt-dlp/Save-MediaArchive.ps1) | `v1.0` | *New — to be tested* | Supersedes [`Save-YouTubeChannels.ps1`, `Save-SoundCloudChannels.ps1` & `Save-UrlBatch.ps1` v2.0](https://github.com/KnPk11/personal-toolkit/tree/33e6a96/web-and-media-archival/yt-dlp) (`33e6a96`) |
 | [`Quarantine-MacOSJunk.ps1`](windows-admin/Quarantine-MacOSJunk.ps1) | `v1.1` | `v1.0` ([`79f9d4c`](https://github.com/KnPk11/personal-toolkit/commit/79f9d4c)) | New — to be tested (single-pass scan, explicit root/system guardrail, `-LiteralPath` & `.junk_quarantine` exclusion) |
 | [`Rename-MediaFiles.ps1`](windows-admin/Rename-MediaFiles.ps1) | `v2.0` | *New — to be tested* | Supersedes [`Rename-MediaFiles.ps1` v1.1 & `Optimize-PhotoArchive.ps1` v1.0](https://github.com/KnPk11/personal-toolkit/tree/c7659ff/windows-admin) (`c7659ff`) |
@@ -81,7 +83,15 @@ personal-toolkit/
 ### Web & Media Archival (`web-and-media-archival/`)
 
 * **[`combine_html.py`](web-and-media-archival/combine_html.py)** *(v1.2 — tested)*: Converts saved `"Webpage, Complete"` dumps (`_files`, `_data`, or `" files"`) into self-contained standalone HTML files and stitches multi-page local HTML websites into a single portable document—inlining local CSS, inline body `url(...)` references, and base64-encoded images while preserving external stylesheet links and skipping embedded iframe targets and empty-body files.
-* **[`file_sampler.py`](web-and-media-archival/file_sampler.py)** *(v1.0 — tested)*: Interactive Python utility that randomly samples configurable quotas of `video`, `images`, and `audio` files from a nested source library and copies them into a destination folder (either flattened with collision-safe `_1` numbering or preserving relative folder trees).
+* **[`file_sampler.py`](web-and-media-archival/file_sampler.py)** *(v2.0 — unit-tested via [`web-and-media-archival/tests/test_file_sampler.py`](web-and-media-archival/tests/test_file_sampler.py); last live-tested version `v1.0` at [`f176a6a`](https://github.com/KnPk11/personal-toolkit/commit/f176a6a))*: Media harvester and stratified random sampler for `video`, `images`, and `audio` across deeply nested folders or old hard drives (with interactive prompt fallback if run without arguments):
+  * **`harvest` (`--all`)**: Single-pass case-insensitive extraction of all media off mixed drives—automatically pruning OS/app junk trees (`AppData`, `Windows`, `Program Files`, `node_modules`, `.junk_quarantine`, etc.) and filtering tiny app icons/UI sound effects (`--min-size-kb`).
+  * **`sample`**: Stratified random batch sampling per category (`--count`, `--seed`).
+  * **Hash-aware collision & duplicate handling**: When flattening multiple folders containing `IMG_0001.jpg`, skips byte-identical copies via lazy SHA-256 checks while renaming genuinely different colliding files to `IMG_0001_1.jpg` (plus optional `--dedupe` for cross-filename deduplication and `--dry-run`).
+
+  ```bash
+  python web-and-media-archival/file_sampler.py "E:\" "D:\ExtractedMedia" --all --dedupe --dry-run
+  python web-and-media-archival/file_sampler.py "K:\Media" "D:\USB_Batch" --mode sample --count 25
+  ```
 * **[`yt-dlp/Save-MediaArchive.ps1`](web-and-media-archival/yt-dlp/Save-MediaArchive.ps1)** *(v1.0 — new, to be tested; supersedes the last live-tested standalone `v2.0` wrappers at [`33e6a96`](https://github.com/KnPk11/personal-toolkit/tree/33e6a96/web-and-media-archival/yt-dlp))*: Unified PowerShell `yt-dlp` archiver driven by an external git-ignored `channels.json` (copy [`channels.example.json`](web-and-media-archival/yt-dlp/channels.example.json) to `channels.json`):
   * **Platform-agnostic profiles**: Groups subscriptions into **`video_sources`** (tiered `1440p` / `1080p` / `720p` video channels with `--break-on-existing`, anti-throttle jitter, portable `bin\deno.exe` `ejs:github` challenge solving, and per-source archive logs), **`audio_sources`** (DJ mixes, podcasts, and music feeds across SoundCloud, Mixcloud, Bandcamp, or YouTube—extracting audio with artwork/metadata/JSON sidecars while omitting `--break-on-existing` so pinned mixes don't hide newer uploads), and **`-Url`** (high-throughput one-off downloads).
   * **Focused runtime overrides & dry-run**: `-Mode All|Video|Audio`, `-Url`, `-Resolution`, `-AudioOnly`, `-AudioFormat`, `-AudioQuality`, `-After` / `-Before` (`none` clears config defaults), `-Items` (e.g. `"1:24"` slice), `-Max`, `-NoUpdate`, `-NoPause`, and native PowerShell `-WhatIf`. *(Kept in native PowerShell for straightforward Windows maintenance; the language-agnostic `channels.json` schema can be shared with a Bash/Linux wrapper if needed later.)*
