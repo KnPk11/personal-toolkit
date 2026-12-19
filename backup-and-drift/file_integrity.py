@@ -21,7 +21,7 @@ Features:
     - Human-readable size formatting.
 
 Usage:
-    python manifest_integrity.py [index|check|repair] [folder_path]
+    python file_integrity.py [index|check|repair] [folder_path]
 """
 
 import os
@@ -151,6 +151,6 @@ def run_task(root_path, mode):
 
 if __name__ == "__main__":
     if len(sys.argv) < 3:
-        print("Usage: python manifest_integrity.py [index|check|repair] [folder_path]")
+        print("Usage: python file_integrity.py [index|check|repair] [folder_path]")
     else:
         run_task(sys.argv[2], sys.argv[1])
