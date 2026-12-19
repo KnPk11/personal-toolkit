@@ -21,7 +21,8 @@ personal-toolkit/
 │       ├── test_cleanup_check.py        # Automated unit tests for cleanup_check.py
 │       └── test_directory_drift_sync.py # Automated unit & chaos-scramble test suite
 ├── music-library-toolkit/
-│   └── audio_tagger.py             # Folder-to-ID3-comment duplicate playlist merger
+│   ├── audio_tagger.py             # Folder-to-ID3-comment duplicate playlist merger
+│   └── audio_tagger_fuzzy.py       # Interactive fuzzy POPM 4-star playlist rater & merger
 ├── web-and-media-archival/
 │   ├── combine_html.py             # Offline HTML & asset bundler / page stitcher
 │   ├── file_sampler.py             # Media harvester & stratified random file sampler
@@ -49,6 +50,7 @@ personal-toolkit/
 | [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.4` | `v1.3` ([`df04847`](https://github.com/KnPk11/personal-toolkit/commit/df04847)) | Unit-tested (`--dry-run`, `--two-way`, `--hash`, CLI flags; live Windows run pending) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
 | [`audio_tagger.py`](music-library-toolkit/audio_tagger.py) | `v1.0` | `v1.0` | Tested (exact `artist - title` playlist-folder deduplicator appending folder name to ID3 `COMM`) |
+| [`audio_tagger_fuzzy.py`](music-library-toolkit/audio_tagger_fuzzy.py) | `v1.0` | `v1.0` | Tested (interactive `thefuzz` playlist-folder deduplicator writing 4-star ID3 `POPM` ratings) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.2` | `v1.2` | Tested (inline body CSS `url()` inlining & empty-body skip) |
 | [`file_sampler.py`](web-and-media-archival/file_sampler.py) | `v2.0` | `v1.0` ([`f176a6a`](https://github.com/KnPk11/personal-toolkit/commit/f176a6a)) | Unit-tested (`harvest` `--all` & `sample` modes, OS/icon noise filters, hash-aware collision dedupe & `--dry-run`) |
 | [`Save-MediaArchive.ps1`](web-and-media-archival/yt-dlp/Save-MediaArchive.ps1) | `v1.0` | *New — to be tested* | Supersedes [`Save-YouTubeChannels.ps1`, `Save-SoundCloudChannels.ps1` & `Save-UrlBatch.ps1` v2.0](https://github.com/KnPk11/personal-toolkit/tree/33e6a96/web-and-media-archival/yt-dlp) (`33e6a96`) |
@@ -86,6 +88,7 @@ personal-toolkit/
 ### Music Library & DJ Toolkit (`music-library-toolkit/`)
 
 * **[`audio_tagger.py`](music-library-toolkit/audio_tagger.py)** *(v1.0 — tested)*: Consolidates duplicate folder-based playlists into a single Master audio library—matching tracks by exact `artist - title` tag signature, appending the subfolder name into the Master file's `; `-delimited ID3 `COMM` (Comment) tag without duplicates, and removing the redundant copy.
+* **[`audio_tagger_fuzzy.py`](music-library-toolkit/audio_tagger_fuzzy.py)** *(v1.0 — tested)*: Interactive fuzzy-matching counterpart (`thefuzz` `token_sort_ratio`) that pairs duplicate playlist-folder tracks against the Master library with a `Proceed? [y/n]` confirmation prompt, writes a Windows Explorer 4-star `POPM` (`196`) rating onto the Master file, and deletes the duplicate copy.
 
 ### Web & Media Archival (`web-and-media-archival/`)
 
