@@ -1,20 +1,46 @@
 #!/usr/bin/env python3
-"""Unified Playlist-Folder to Master-Library ID3 Merger & Deduplicator (v1.0).
+"""Audio Tagger & Playlist-Folder Deduplicator (v1.0).
 
-Consolidates ``audio_tagger.py`` and ``audio_tagger_fuzzy.py`` into a single
-safe-by-default CLI (with interactive prompt fallback):
+Purpose
+-------
+When curating a DJ or personal music collection, it is common to end up with
+separate "playlist" or "subgenre" folders (e.g. ``Peak Time/``, ``Warm Up/``,
+``Spotlight/``) containing physical duplicate copies of tracks that already
+exist in your main Master music library.
 
-  - Indexes a Master audio library by normalised ``artist - title`` signature
-    using ``mutagen`` directly (no ``music-tag`` dependency required).
-  - Scans immediate subfolders of a playlist/subgenre parent directory for
-    matching tracks using exact matching and optional ``--fuzzy`` token-sort
-    matching (uses ``thefuzz`` if installed, or standard-library ``difflib``).
-  - Transfers subfolder names into the Master track's ``; ``-delimited Comment
-    tag (``--append-comment``) and/or sets a 1-5 star Windows Explorer ``POPM``
-    rating (``--stars``), preserving the Master file's original modification
-    timestamp by default.
-  - Runs in safe **dry-run mode by default**; pass ``--apply`` to write tags
-    and delete duplicate copies (or ``--apply --keep-duplicates`` to tag only).
+This tool migrates that folder-based organisation into proper ID3 tags on your
+Master files and cleans up the redundant copies:
+
+  Before:
+    D:\\Playlists\\Peak Time\\Bicep - Glue.mp3      (duplicate copy)
+    D:\\Playlists\\Warm Up\\Bicep - Glue.mp3        (duplicate copy)
+    K:\\Master_Library\\Bicep - Glue.mp3            (master copy to keep)
+
+  After (--append-comment --stars 4 --apply):
+    K:\\Master_Library\\Bicep - Glue.mp3            -> Comment: "Peak Time; Warm Up"
+                                                       Rating : 4 stars (original mtime kept)
+    D:\\Playlists\\...\\Bicep - Glue.mp3            -> duplicate copies deleted
+                                                       (tracks NOT in Master are left untouched)
+
+Common Use Cases
+----------------
+  1. Convert physical playlist folders into tags: Append each subfolder's name
+     into the Master track's ``; ``-separated Comment tag (``--append-comment``)
+     so ``generate_playlists.py`` can build ``.m3u8`` playlists without duplicate MP3s.
+  2. Rate tracks from a "Favourites / Spotlight" folder: Apply a 1-5 star
+     Windows Explorer ``POPM`` rating (``--stars 4``) to every Master track
+     found in a folder—using ``--fuzzy 85`` to catch slight artist/title
+     variations interactively—then delete the duplicate files.
+  3. Tag Master tracks from a USB stick without deleting (``--keep-duplicates``):
+     Sync folder tags/ratings back onto Master whilst leaving Folder A intact.
+
+Safety
+------
+  - Runs in **read-only dry-run mode by default** (pass ``--apply`` to execute).
+  - Preserves each Master file's original modification timestamp (``mtime``)
+    so chronological "date downloaded" sorting is never disrupted.
+  - Only deletes a duplicate copy if its match exists in Master and the tag
+    write succeeds; unique tracks in Folder A are never deleted.
 
 Dependencies:
     pip install mutagen          # required for reading/writing audio tags
