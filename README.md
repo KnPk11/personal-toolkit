@@ -18,6 +18,7 @@ personal-toolkit/
 │   ├── cleanup_check.py            # Archive vs live drive survivor triage & diff tool
 │   ├── directory_drift_sync.py     # Unified pre-sync drift adviser & backup realigner
 │   ├── file_integrity.py           # Hash-based file corruption (bit-rot) & move/rename checker
+│   ├── find_duplicates.py          # 3-tier (size -> 1 MB partial -> full MD5) duplicate file scanner
 │   └── tests/
 │       ├── test_cleanup_check.py        # Automated unit tests for cleanup_check.py
 │       └── test_directory_drift_sync.py # Automated unit & chaos-scramble test suite
@@ -54,6 +55,7 @@ personal-toolkit/
 | [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.4` | `v1.3` ([`df04847`](https://github.com/KnPk11/personal-toolkit/commit/df04847)) | Unit-tested (`--dry-run`, `--two-way`, `--hash`, CLI flags; live Windows run pending) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
 | [`file_integrity.py`](backup-and-drift/file_integrity.py) | `v1.0` | `v1.0` | Tested (hash-based bit-rot vs move/rename `[DRIFT]` audit with `index`/`check`/`repair`) |
+| [`find_duplicates.py`](backup-and-drift/find_duplicates.py) | `v1.0` | `v1.0` | Tested (3-tier size -> 1 MB partial MD5 -> full MD5 duplicate scanner & wasted-space report) |
 | [`audio_tagger_with_dedupe.py`](music-library-toolkit/audio_tagger_with_dedupe.py) | `v1.0` | *New — unit-tested* | Supersedes [`audio_tagger.py` & `audio_tagger_fuzzy.py` v1.0](https://github.com/KnPk11/personal-toolkit/tree/ea4ac71/music-library-toolkit) (`ea4ac71`) |
 | [`generate_playlists.py`](music-library-toolkit/generate_playlists.py) | `v1.0` | `v1.0` | Tested (smart `.m3u8` playlist generator from JSON tag manifest using meta-genre keyword groups & recipes) |
 | [`media_tag_indexer.py`](music-library-toolkit/media_tag_indexer.py) | `v1.0` | `v1.0` | Tested (exports MP3 ID3 tags, Windows `POPM` 1–5 star ratings, `TMOO`/`TXXX:Mood` & comments to JSON) |
@@ -96,6 +98,11 @@ personal-toolkit/
   python backup-and-drift/file_integrity.py index  "Z:\MediaArchive"
   python backup-and-drift/file_integrity.py check  "Z:\MediaArchive"
   python backup-and-drift/file_integrity.py repair "Z:\MediaArchive"
+  ```
+* **[`find_duplicates.py`](backup-and-drift/find_duplicates.py)** *(v1.0 — tested)*: Zero-dependency duplicate file scanner using a three-tier I/O reduction pipeline (**exact byte size** → **first 1 MB partial MD5** → **full MD5 verification**) and reporting grouped duplicate paths alongside total wasted space in GB.
+
+  ```bash
+  python backup-and-drift/find_duplicates.py "D:\Media"
   ```
 
 ### Music Library & DJ Toolkit (`music-library-toolkit/`)
