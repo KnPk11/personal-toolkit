@@ -17,6 +17,7 @@ personal-toolkit/
 ├── backup-and-drift/
 │   ├── cleanup_check.py            # Archive vs live drive survivor triage & diff tool
 │   ├── directory_drift_sync.py     # Unified pre-sync drift adviser & backup realigner
+│   ├── manifest_integrity.py       # JSON hash manifest bit-rot & move/rename integrity checker
 │   └── tests/
 │       ├── test_cleanup_check.py        # Automated unit tests for cleanup_check.py
 │       └── test_directory_drift_sync.py # Automated unit & chaos-scramble test suite
@@ -52,6 +53,7 @@ personal-toolkit/
 | [`web-page-scroller.ahk`](ahk-utilities/web-page-scroller.ahk) | `v2.1` | `v2.1` *(quick-tested)* | Quick-tested (clickable 3×2 GUI + `F6`–`F8` hotkeys, auto browser focus, speed slider, tray & INI state; `v1.0` at [`d61ab72`](https://github.com/KnPk11/personal-toolkit/commit/d61ab72)) |
 | [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.4` | `v1.3` ([`df04847`](https://github.com/KnPk11/personal-toolkit/commit/df04847)) | Unit-tested (`--dry-run`, `--two-way`, `--hash`, CLI flags; live Windows run pending) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
+| [`manifest_integrity.py`](backup-and-drift/manifest_integrity.py) | `v1.0` | `v1.0` | Tested (`manifest.json` MD5 bit-rot vs move/rename `[DRIFT]` audit with `index`/`check`/`repair`) |
 | [`audio_tagger_with_dedupe.py`](music-library-toolkit/audio_tagger_with_dedupe.py) | `v1.0` | *New — unit-tested* | Supersedes [`audio_tagger.py` & `audio_tagger_fuzzy.py` v1.0](https://github.com/KnPk11/personal-toolkit/tree/ea4ac71/music-library-toolkit) (`ea4ac71`) |
 | [`generate_playlists.py`](music-library-toolkit/generate_playlists.py) | `v1.0` | `v1.0` | Tested (smart `.m3u8` playlist generator from JSON tag manifest using meta-genre keyword groups & recipes) |
 | [`media_tag_indexer.py`](music-library-toolkit/media_tag_indexer.py) | `v1.0` | `v1.0` | Tested (exports MP3 ID3 tags, Windows `POPM` 1–5 star ratings, `TMOO`/`TXXX:Mood` & comments to JSON) |
@@ -87,6 +89,13 @@ personal-toolkit/
   python backup-and-drift/directory_drift_sync.py advise  "K:\My Documents" "Z:\My Documents" --min-size-mb 100
   python backup-and-drift/directory_drift_sync.py realign "K:\My Documents" "Z:\My Documents"          # dry-run
   python backup-and-drift/directory_drift_sync.py realign "K:\My Documents" "Z:\My Documents" --apply  # execute
+  ```
+* **[`manifest_integrity.py`](backup-and-drift/manifest_integrity.py)** *(v1.0 — tested)*: Zero-dependency bit-rot and drift auditor for media archives on external NTFS/exFAT drives without native filesystem checksums. Maintains a `manifest.json` hash database across three modes (`index`, `check`, `repair`), explicitly distinguishing silent data corruption (`[CORRUPTED]` — hash changed at the same path) from reorganised/renamed files (`[DRIFT]`), deletions (`[MISSING]`), and additions (`[NEW]`).
+
+  ```bash
+  python backup-and-drift/manifest_integrity.py index  "Z:\MediaArchive"
+  python backup-and-drift/manifest_integrity.py check  "Z:\MediaArchive"
+  python backup-and-drift/manifest_integrity.py repair "Z:\MediaArchive"
   ```
 
 ### Music Library & DJ Toolkit (`music-library-toolkit/`)
