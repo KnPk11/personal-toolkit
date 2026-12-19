@@ -21,6 +21,7 @@ personal-toolkit/
 │       ├── test_cleanup_check.py        # Automated unit tests for cleanup_check.py
 │       └── test_directory_drift_sync.py # Automated unit & chaos-scramble test suite
 ├── music-library-toolkit/
+│   ├── generate_playlists.py       # Rule-based smart .m3u8 playlist generator from JSON tags
 │   ├── merge_playlist_folders.py   # Unified exact/fuzzy playlist-folder to ID3 tag merger
 │   └── tests/
 │       └── test_merge_playlist_folders.py # Automated unit tests for merge_playlist_folders.py
@@ -50,6 +51,7 @@ personal-toolkit/
 | [`web-page-scroller.ahk`](ahk-utilities/web-page-scroller.ahk) | `v2.1` | `v2.1` *(quick-tested)* | Quick-tested (clickable 3×2 GUI + `F6`–`F8` hotkeys, auto browser focus, speed slider, tray & INI state; `v1.0` at [`d61ab72`](https://github.com/KnPk11/personal-toolkit/commit/d61ab72)) |
 | [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.4` | `v1.3` ([`df04847`](https://github.com/KnPk11/personal-toolkit/commit/df04847)) | Unit-tested (`--dry-run`, `--two-way`, `--hash`, CLI flags; live Windows run pending) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
+| [`generate_playlists.py`](music-library-toolkit/generate_playlists.py) | `v1.0` | `v1.0` | Tested (smart `.m3u8` playlist generator from JSON tag manifest using meta-genre keyword groups & recipes) |
 | [`merge_playlist_folders.py`](music-library-toolkit/merge_playlist_folders.py) | `v1.0` | *New — unit-tested* | Supersedes [`audio_tagger.py` & `audio_tagger_fuzzy.py` v1.0](https://github.com/KnPk11/personal-toolkit/tree/ea4ac71/music-library-toolkit) (`ea4ac71`) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.2` | `v1.2` | Tested (inline body CSS `url()` inlining & empty-body skip) |
 | [`file_sampler.py`](web-and-media-archival/file_sampler.py) | `v2.0` | `v1.0` ([`f176a6a`](https://github.com/KnPk11/personal-toolkit/commit/f176a6a)) | Unit-tested (`harvest` `--all` & `sample` modes, OS/icon noise filters, hash-aware collision dedupe & `--dry-run`) |
@@ -87,6 +89,7 @@ personal-toolkit/
 
 ### Music Library & DJ Toolkit (`music-library-toolkit/`)
 
+* **[`generate_playlists.py`](music-library-toolkit/generate_playlists.py)** *(v1.0 — tested)*: Lightweight smart `.m3u8` playlist generator designed for quickly assembling playlists on the fly (e.g. for guests or parties) from a JSON library tag dump—matching tracks across fuzzy meta-genre keyword groups (`Techno_All`, `House_All`, `Chillout_Lounge`, `Bass_Music`), star ratings, virtual playlist tags, and release years.
 * **[`merge_playlist_folders.py`](music-library-toolkit/merge_playlist_folders.py)** *(v1.0 — unit-tested via [`music-library-toolkit/tests/test_merge_playlist_folders.py`](music-library-toolkit/tests/test_merge_playlist_folders.py); supersedes the last live-tested standalone `audio_tagger.py` & `audio_tagger_fuzzy.py` at [`ea4ac71`](https://github.com/KnPk11/personal-toolkit/tree/ea4ac71/music-library-toolkit))*: Unified CLI (with interactive setup fallback) for consolidating duplicate folder-based playlists into a single Master audio library:
   * **Exact + optional `--fuzzy` matching**: Reads `artist - title` signatures via `mutagen` alone (dropping the `music-tag` dependency) and supports interactive `[y/n/a/q]` fuzzy token-sort matching (using `thefuzz` if installed, or standard-library `difflib` automatically).
   * **Flexible metadata transfer & `mtime` preservation**: Appends subfolder names to `; `-delimited Comment tags (`--append-comment`), sets 1–5 star Windows Explorer `POPM` ratings (`--stars 1..5`), or performs both in one pass while preserving each Master track's original file modification timestamp by default.
