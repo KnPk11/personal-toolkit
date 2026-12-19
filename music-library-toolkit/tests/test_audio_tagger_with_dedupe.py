@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for music-library-toolkit/merge_playlist_folders.py."""
+"""Unit tests for music-library-toolkit/audio_tagger_with_dedupe.py."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-import merge_playlist_folders as mpf  # noqa: E402
+import audio_tagger_with_dedupe as mpf  # noqa: E402
 
 
 class TestMergePlaylistFolders(unittest.TestCase):
