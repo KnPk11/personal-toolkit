@@ -33,3 +33,5 @@ __pycache__/
 manifest.json
 _REVIEW_OUT/
 .junk_quarantine/
+.diskrefresh/
+*.diskrefresh.*

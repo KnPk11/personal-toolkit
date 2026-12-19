@@ -17,6 +17,10 @@ personal-toolkit/
 ├── backup-and-drift/
 │   ├── cleanup_check.py            # Archive vs live drive survivor triage & diff tool
 │   ├── directory_drift_sync.py     # Unified pre-sync drift adviser & backup realigner
+│   ├── disk-refresh/               # FileFresh: copy-aside HDD refresher & SSD/flash bit-rot scrubber
+│   │   ├── README.md               # Full usage guide & safety model for FileFresh
+│   │   ├── Start-Here.cmd          # Windows launcher & drag-and-drop wrapper
+│   │   └── diskrefresh.py          # Zero-dependency file refresher & SHA-256 journal tool
 │   ├── file_integrity.py           # Hash-based file corruption (bit-rot) & move/rename checker
 │   ├── find_duplicates.py          # 3-tier (size -> 1 MB partial -> full MD5) duplicate file scanner
 │   └── tests/
@@ -54,6 +58,7 @@ personal-toolkit/
 | [`web-page-scroller.ahk`](ahk-utilities/web-page-scroller.ahk) | `v2.1` | `v2.1` *(quick-tested)* | Quick-tested (clickable 3×2 GUI + `F6`–`F8` hotkeys, auto browser focus, speed slider, tray & INI state; `v1.0` at [`d61ab72`](https://github.com/KnPk11/personal-toolkit/commit/d61ab72)) |
 | [`cleanup_check.py`](backup-and-drift/cleanup_check.py) | `v1.4` | `v1.3` ([`df04847`](https://github.com/KnPk11/personal-toolkit/commit/df04847)) | Unit-tested (`--dry-run`, `--two-way`, `--hash`, CLI flags; live Windows run pending) |
 | [`directory_drift_sync.py`](backup-and-drift/directory_drift_sync.py) | `v1.0` | *New — unit-tested* | Supersedes standalone drift suite at [`2bcf9db`](https://github.com/KnPk11/personal-toolkit/tree/2bcf9db/backup-and-drift) (`2bcf9db`) |
+| [`diskrefresh.py`](backup-and-drift/disk-refresh/diskrefresh.py) | `v1.0` | *New — to be tested* | Self-test suite passes; live Windows 11 trial pending (copy-aside HDD refresh & SSD/flash bit-rot verifier) |
 | [`file_integrity.py`](backup-and-drift/file_integrity.py) | `v1.0` | `v1.0` | Tested (hash-based bit-rot vs move/rename `[DRIFT]` audit with `index`/`check`/`repair`) |
 | [`find_duplicates.py`](backup-and-drift/find_duplicates.py) | `v1.0` | `v1.0` | Tested (3-tier size -> 1 MB partial MD5 -> full MD5 duplicate scanner & wasted-space report) |
 | [`audio_tagger_with_dedupe.py`](music-library-toolkit/audio_tagger_with_dedupe.py) | `v1.0` | *New — unit-tested* | Supersedes [`audio_tagger.py` & `audio_tagger_fuzzy.py` v1.0](https://github.com/KnPk11/personal-toolkit/tree/ea4ac71/music-library-toolkit) (`ea4ac71`) |
@@ -91,6 +96,15 @@ personal-toolkit/
   python backup-and-drift/directory_drift_sync.py advise  "K:\My Documents" "Z:\My Documents" --min-size-mb 100
   python backup-and-drift/directory_drift_sync.py realign "K:\My Documents" "Z:\My Documents"          # dry-run
   python backup-and-drift/directory_drift_sync.py realign "K:\My Documents" "Z:\My Documents" --apply  # execute
+  ```
+* **[`disk-refresh/diskrefresh.py`](backup-and-drift/disk-refresh/diskrefresh.py)** *(v1.0 — new, to be tested on Windows 11; built-in `self-test` suite passes — see [`disk-refresh/README.md`](backup-and-drift/disk-refresh/README.md))*: Zero-dependency file-level alternative to legacy sector refreshers (*DiskFresh*) for Windows 11 and Linux:
+  * **Media-aware modes**: On spinning HDDs (`--media hdd`), writes a verified copy beside each file (`.diskrefresh.tmp`), flushes and reads back bypassing the OS RAM page cache (`FILE_FLAG_NO_BUFFERING` / `POSIX_FADV_DONTNEED`), atomically swaps via Win32 `ReplaceFileW` keeping a `.diskrefresh.bak` backup until post-swap verification succeeds, and restores original Windows `CreationTime`, `ModifiedTime`, and attributes. On SSDs and USB flash (`--media ssd|flash`), defaults to read-only `verify` to avoid unnecessary flash wear unless `--rewrite` is explicitly requested.
+  * **Off-drive journal & stall protection**: Stores resumable SHA-256 journals in `~/.diskrefresh/` (detecting silent bit-rot without overwriting damaged bytes), skips symlinks/junctions/cloud placeholders/EFS/sparse/hard-linked files by default, cools down automatically if a tired drive stalls, and pauses cleanly between files on `Ctrl+C` or a `PAUSE` file.
+
+  ```powershell
+  py -3 backup-and-drift\disk-refresh\diskrefresh.py self-test
+  py -3 backup-and-drift\disk-refresh\diskrefresh.py verify  "D:\MyArchive"
+  py -3 backup-and-drift\disk-refresh\diskrefresh.py refresh "D:\MyArchive" --media hdd --max-gb 1
   ```
 * **[`file_integrity.py`](backup-and-drift/file_integrity.py)** *(v1.0 — tested)*: Zero-dependency bit-rot and drift auditor for protecting files on external NTFS/exFAT drives without native filesystem checksums. Maintains a `manifest.json` hash database across three modes (`index`, `check`, `repair`), explicitly distinguishing silent data corruption (`[CORRUPTED]` — hash changed at the same path) from reorganised/renamed files (`[DRIFT]`), deletions (`[MISSING]`), and additions (`[NEW]`).
 

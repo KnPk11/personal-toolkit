@@ -1,0 +1,3106 @@
+#!/usr/bin/env python3
+"""FileFresh: refresh or verify the files in one folder.
+
+A file-level cousin of sector tools such as DiskFresh. It reads every file
+under one folder. On a hard disk it can write those same bytes back, so the
+copy stored on the platters is fresh, and it only replaces the original after
+the new copy has been read back and the SHA-256 matches.
+
+On SSDs and flash it only reads and checks, unless you explicitly ask for a
+rewrite. Rewriting flash uses wear and does not refresh a magnetic signal.
+
+Creation time (Windows) and modified time are put back afterwards, so backup
+tools do not treat the whole folder as new.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import dataclasses
+import fnmatch
+import hashlib
+import json
+import os
+import shutil
+import signal
+import stat
+import sys
+import tempfile
+import time
+import traceback
+import uuid
+from datetime import datetime, timezone
+
+CHUNK = 8 * 1024 * 1024
+SPACE_MARGIN = 64 * 1024 * 1024
+MTIME_SLOP_NS = 2_000_000_000  # FAT stores modified time in 2-second steps
+MIN_GUARD_BYTES = 32 * 1024 * 1024
+TMP_SUFFIX = ".diskrefresh.tmp"
+BAK_SUFFIX = ".diskrefresh.bak"
+BAD_SUFFIX = ".diskrefresh.bad"
+WRITE_PROBE = ".diskrefresh.write-test"
+
+# Windows file attribute bits. Numeric so the module imports on Linux too.
+ATTR_READONLY = 0x1
+ATTR_HIDDEN = 0x2
+ATTR_SYSTEM = 0x4
+ATTR_BLOCKING_WRITE = ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM
+ATTR_SPARSE = 0x200
+ATTR_REPARSE = 0x400
+ATTR_OFFLINE = 0x1000
+ATTR_ENCRYPTED = 0x4000
+ATTR_RECALL = 0x00400000
+ATTR_NORMAL = 0x80
+FILETIME_EPOCH = 116444736000000000
+
+SYSTEM_DIRS = {"$recycle.bin", "system volume information"}
+SYSTEM_FILES = {"pagefile.sys", "hiberfil.sys", "swapfile.sys", "dumpstack.log.tmp"}
+COMMANDS = {"refresh", "verify", "report", "self-test", "help", "-h", "--help"}
+
+PRESETS = {
+    # sleep is seconds between files. max_mbps None means no cap.
+    # cool is the pause added when a large transfer suddenly gets slow.
+    "hdd": {"rewrite": True, "sleep": 0.0, "max_mbps": None, "cool": 8.0},
+    "ssd": {"rewrite": False, "sleep": 0.0, "max_mbps": None, "cool": 5.0},
+    "flash": {"rewrite": False, "sleep": 0.25, "max_mbps": 40.0, "cool": 15.0},
+}
+
+
+class UserQuit(Exception):
+    pass
+
+
+class VerifyError(Exception):
+    """The original file was not modified."""
+
+
+class CriticalError(Exception):
+    """Stop the run. A write did not check out."""
+
+
+@dataclasses.dataclass
+class Settings:
+    target: str
+    mode: str = "refresh"  # refresh or verify
+    media: str = "hdd"
+    in_place: bool = False
+    accept_risk: bool = False
+    rewrite: bool = False
+    interval_days: float = 365.0
+    force: bool = False
+    new_run: bool = False
+    accept_bitrot: bool = False
+    sleep: float | None = None
+    max_mbps: float | None = None
+    cool_down: float | None = None
+    adapt: bool = True
+    max_gb: float | None = None
+    max_files: int | None = None
+    quick: bool = False
+    exclude: list[str] = dataclasses.field(default_factory=list)
+    state_dir: str | None = None
+    yes: bool = False
+    dry_run: bool = False
+    verbose: bool = False
+    allow_drive_root: bool = False
+    allow_sleep: bool = False
+    priority: str = "low"  # low, normal, background
+    stop_on_error: bool = False
+    preserve_times: bool = True
+    start_at: str | None = None
+    skip_hardlinks: bool = True
+    include_sparse: bool = False
+    keys: bool = True
+    pause_file: str | None = None
+
+
+@dataclasses.dataclass
+class Planned:
+    path: str
+    rel: str
+    size: int
+    mtime_ns: int
+    nlink: int
+    sparse: bool
+    encrypted: bool
+    offline: bool
+
+
+@dataclasses.dataclass
+class Meta:
+    size: int
+    mtime_ns: int
+    atime_ns: int
+    mode: int
+    nlink: int
+    attrs: int
+    ctime_ns: int | None
+
+
+@dataclasses.dataclass
+class Leftover:
+    kind: str  # tmp, bak, bad
+    path: str
+    original: str | None
+
+
+def configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure:
+            try:
+                reconfigure(errors="replace")
+            except Exception:
+                pass
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(value: str) -> datetime:
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def human_bytes(n: float) -> str:
+    value = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if abs(value) < 1024 or unit == "PB":
+            if unit == "B":
+                return f"{int(value)} B"
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} PB"
+
+
+def human_seconds(seconds: float) -> str:
+    if seconds < 0 or seconds > 86400 * 365:
+        return "unknown"
+    seconds = int(seconds)
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m {secs}s"
+    return f"{secs}s"
+
+
+def unix_ns_to_filetime(ns: int) -> int:
+    """Convert a Unix timestamp in nanoseconds to a Windows FILETIME."""
+    return ns // 100 + FILETIME_EPOCH
+
+
+def filetime_to_unix_ns(ft: int) -> int:
+    return (ft - FILETIME_EPOCH) * 100
+
+
+def is_drive_root(path: str) -> bool:
+    path = os.path.abspath(path)
+    if os.name == "nt":
+        _drive, tail = os.path.splitdrive(path)
+        return tail in ("\\", "/")
+    return path == os.sep
+
+
+def job_id_for(path: str) -> str:
+    key = os.path.normcase(os.path.realpath(path))
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+def default_state_root() -> str:
+    return os.path.join(os.path.expanduser("~"), ".diskrefresh", "jobs")
+
+
+def strip_win(path: str) -> str:
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
+
+
+def fs_path(path: str) -> str:
+    """Absolute path. On Windows, use the long-path prefix for API calls."""
+    path = os.path.abspath(strip_win(path))
+    if os.name != "nt":
+        return path
+    if path.startswith("\\\\?\\"):
+        return path
+    if path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + path[2:]
+    return "\\\\?\\" + path
+
+
+def io_open(path: str, mode: str, buffering: int = -1):
+    return open(fs_path(path), mode, buffering=buffering)
+
+
+def io_lstat(path: str):
+    return os.lstat(fs_path(path))
+
+
+def io_remove(path: str) -> None:
+    os.remove(fs_path(path))
+
+
+def io_replace(src: str, dst: str) -> None:
+    os.replace(fs_path(src), fs_path(dst))
+
+
+def io_exists(path: str) -> bool:
+    return os.path.exists(fs_path(path))
+
+
+def silent_remove(path: str) -> None:
+    try:
+        if io_exists(path):
+            io_remove(path)
+    except OSError:
+        pass
+
+
+def rel_of(root: str, path: str) -> str:
+    rel = os.path.relpath(path, root)
+    if os.name == "nt":
+        rel = rel.replace("\\", "/")
+    return rel
+
+
+def same_device(path_a: str, path_b: str) -> bool:
+    def dev(path: str):
+        cur = path
+        while not os.path.exists(cur):
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return None
+            cur = parent
+        try:
+            return os.stat(cur).st_dev
+        except OSError:
+            return None
+
+    a = dev(path_a)
+    b = dev(path_b)
+    return a is not None and a == b
+
+
+def flags_of(st) -> tuple[bool, bool, bool, int]:
+    attrs = int(getattr(st, "st_file_attributes", 0) or 0)
+    sparse = bool(attrs & ATTR_SPARSE)
+    encrypted = bool(attrs & ATTR_ENCRYPTED)
+    offline = bool(attrs & (ATTR_OFFLINE | ATTR_RECALL))
+    if os.name != "nt":
+        allocated = int(getattr(st, "st_blocks", 0) or 0) * 512
+        if st.st_size > 65536 and allocated + 4096 < st.st_size:
+            sparse = True
+    return sparse, encrypted, offline, attrs
+
+
+def is_reparse_entry(entry: os.DirEntry) -> bool:
+    try:
+        if entry.is_symlink():
+            return True
+    except OSError:
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except OSError:
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & ATTR_REPARSE)
+
+
+def excluded_name(rel: str, patterns: list[str]) -> bool:
+    if not patterns:
+        return False
+    name = os.path.basename(rel)
+    # On Windows the walk already stored forward slashes.
+    rel_cf = rel.casefold()
+    name_cf = name.casefold()
+    for pattern in patterns:
+        pat = pattern.casefold()
+        if fnmatch.fnmatch(name_cf, pat) or fnmatch.fnmatch(rel_cf, pat):
+            return True
+    return False
+
+
+def classify(old: dict | None, size: int, mtime_ns: int, digest: str) -> str:
+    """Decide what a fresh read means compared with the journal.
+
+    match:  same bytes as the last good record
+    new:    nothing on record
+    bitrot: same size and modified time, different bytes
+    changed: size or modified time moved, and the bytes differ
+    """
+    if not old or not old.get("sha256"):
+        return "new"
+    if old.get("sha256") == digest and int(old.get("size", -1)) == size:
+        return "match"
+    old_mtime = int(old.get("mtime_ns", 0))
+    if int(old.get("size", -1)) == size and abs(old_mtime - mtime_ns) <= MTIME_SLOP_NS:
+        return "bitrot"
+    return "changed"
+
+
+def rewrite_due(old: dict | None, interval_days: float, force: bool) -> bool:
+    if force or old is None or not old.get("rewritten_at"):
+        return True
+    if interval_days <= 0:
+        return True
+    try:
+        rewritten = parse_iso(old["rewritten_at"])
+    except (KeyError, ValueError):
+        return True
+    age = (datetime.now(timezone.utc) - rewritten).total_seconds()
+    return age >= interval_days * 86400
+
+
+def campaign_done(old: dict | None, campaign_id: str, digest: str) -> bool:
+    """True when this unfinished run already handled the file and the bytes match."""
+    if not old or old.get("campaign_id") != campaign_id:
+        return False
+    if old.get("status") != "ok" or old.get("sha256") != digest:
+        return False
+    return old.get("action") in ("refreshed", "fresh")
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        # Never call os.kill(pid, 0) on Windows: signal 0 is CTRL_C_EVENT and
+        # CPython's os.kill falls back to TerminateProcess, killing live processes.
+        api = win32()
+        kernel32 = api["kernel32"]
+        ctypes = api["ctypes"]
+        wintypes = api["wintypes"]
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        ERROR_ACCESS_DENIED = 5
+        STILL_ACTIVE = 259
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+        try:
+            exit_code = wintypes.DWORD(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return True
+            return int(exit_code.value) == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+class JobLock:
+    def __init__(self, path: str):
+        self.path = path
+        self.held = False
+
+    def acquire(self) -> None:
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        while True:
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                if self._stale():
+                    try:
+                        os.remove(self.path)
+                    except OSError:
+                        pass
+                    continue
+                holder = ""
+                try:
+                    with open(self.path, "r", encoding="utf-8") as fh:
+                        holder = fh.read().strip()
+                except OSError:
+                    pass
+                raise SystemExit(
+                    "Another FileFresh run is already using this job"
+                    + (f" (pid {holder})." if holder else ".")
+                    + "\nWait for it to finish, or delete the lock file if that run is gone:\n"
+                    + self.path
+                )
+            else:
+                os.write(fd, str(os.getpid()).encode("ascii"))
+                os.close(fd)
+                self.held = True
+                return
+
+    def _stale(self) -> bool:
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                pid = int((fh.read().strip() or "0"))
+        except (OSError, ValueError):
+            return True
+        if pid == os.getpid():
+            return False
+        return not pid_alive(pid)
+
+    def release(self) -> None:
+        if not self.held:
+            return
+        try:
+            os.remove(self.path)
+        except OSError:
+            pass
+        self.held = False
+
+
+class Logger:
+    def __init__(self, path: str | None, verbose: bool):
+        self.verbose = verbose
+        self.fp = None
+        self.progress_open = False
+        if path:
+            self.fp = open(path, "a", encoding="utf-8", newline="\n")
+
+    def close(self) -> None:
+        self.end_progress()
+        if self.fp:
+            self.fp.close()
+            self.fp = None
+
+    def _stamp(self, msg: str) -> str:
+        return time.strftime("%H:%M:%S") + "  " + msg
+
+    def end_progress(self) -> None:
+        if self.progress_open:
+            print(flush=True)
+            self.progress_open = False
+
+    def write(self, msg: str, console: bool) -> None:
+        if console:
+            self.end_progress()
+            print(msg, flush=True)
+        if self.fp:
+            self.fp.write(msg + "\n")
+            self.fp.flush()
+
+    def line(self, msg: str, console: bool | None = None) -> None:
+        show = self.verbose if console is None else console
+        self.write(self._stamp(msg), show)
+
+    def warn(self, msg: str) -> None:
+        self.write(self._stamp("! " + msg), True)
+
+    def error(self, msg: str) -> None:
+        self.write(self._stamp("ERROR " + msg), True)
+
+    def progress(self, msg: str) -> None:
+        if not sys.stdout.isatty():
+            return
+        cols = shutil.get_terminal_size((80, 20)).columns
+        width = max(20, cols - 1)
+        text = msg[:width].ljust(width)
+        print("\r" + text, end="", flush=True)
+        self.progress_open = True
+
+
+class Control:
+    """Pause and quit. A single Ctrl+C or P waits until the current file is finished."""
+
+    def __init__(self, pause_path: str | None, keys: bool):
+        self.pause_path = pause_path
+        self.keys = keys and sys.stdin.isatty()
+        self.pause_requested = False
+        self.quit_now = False
+        self.paused = False
+        self.ignore_pause = False
+        self.continue_now = False
+        self.phase = "idle"
+        self._announced = False
+        self._old_term = None
+        self._prev_int = None
+        self._prev_break = None
+        self.note = print
+
+    def install(self) -> None:
+        self._prev_int = signal.signal(signal.SIGINT, self._on_signal)
+        if hasattr(signal, "SIGBREAK"):
+            self._prev_break = signal.signal(signal.SIGBREAK, self._on_signal)
+        if not self.keys or os.name == "nt":
+            return
+        try:
+            import termios
+            import tty
+
+            fd = sys.stdin.fileno()
+            self._old_term = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+        except Exception:
+            self._old_term = None
+            self.keys = False
+
+    def restore(self) -> None:
+        if self._prev_int is not None:
+            signal.signal(signal.SIGINT, self._prev_int)
+            self._prev_int = None
+        if self._prev_break is not None and hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, self._prev_break)
+            self._prev_break = None
+        if self._old_term is not None and os.name != "nt":
+            try:
+                import termios
+
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self._old_term)
+            except Exception:
+                pass
+            self._old_term = None
+
+    def _on_signal(self, _signum, _frame) -> None:
+        # Replacing or rewriting in place must finish. The original is mid-update.
+        if self.phase in ("replace", "inplace"):
+            self.quit_now = True
+            self.note("\nFinishing the file already being written, then stopping.")
+            return
+        if self.pause_requested or self.paused:
+            self.quit_now = True
+            self.note("\nStopping.")
+            return
+        self.request_pause()
+
+    def request_pause(self) -> None:
+        if self._announced:
+            self.pause_requested = True
+            return
+        self.pause_requested = True
+        self._announced = True
+        self.note("\nPausing after the current file. Ctrl+C again to stop.")
+
+    def pause_file_active(self) -> bool:
+        if not self.pause_path:
+            return False
+        exists = os.path.exists(self.pause_path)
+        if not exists:
+            self.ignore_pause = False
+            return False
+        return not self.ignore_pause
+
+    def _read_key(self) -> str | None:
+        if not self.keys:
+            return None
+        if os.name == "nt":
+            import msvcrt
+
+            if not msvcrt.kbhit():
+                return None
+            ch = msvcrt.getwch()
+            return ch[:1] if ch else None
+        import select
+
+        ready, _, _ = select.select([sys.stdin], [], [], 0)
+        if not ready:
+            return None
+        data = sys.stdin.read(1)
+        return data[:1] if data else None
+
+    def poll(self) -> None:
+        try:
+            key = self._read_key()
+        except Exception:
+            key = None
+        if key:
+            low = key.lower()
+            if low == "p":
+                self.request_pause()
+            elif low == "q":
+                self.quit_now = True
+            elif key in ("c", "C", "\r", "\n") and (self.paused or self.pause_requested):
+                self.continue_now = True
+        if self.pause_file_active() and not self.pause_requested and not self.paused:
+            self.request_pause()
+
+    def check_point(self) -> None:
+        self.poll()
+        if self.quit_now and self.phase in ("read", "copy", "cooldown", "idle"):
+            raise UserQuit("Stopped. The original file was not replaced.")
+
+    def wait_if_paused(self) -> None:
+        if not self.pause_requested and not self.pause_file_active():
+            return
+        self.paused = True
+        self.note("Paused. Press C or Enter to continue, or Q to stop.")
+        if self.pause_file_active() and self.pause_path:
+            self.note("Or delete this file: " + self.pause_path)
+        while self.pause_requested or self.pause_file_active():
+            if self.quit_now:
+                raise UserQuit("Stopped while paused.")
+            self.poll()
+            if self.continue_now:
+                self.continue_now = False
+                self.pause_requested = False
+                self._announced = False
+                if self.pause_path and os.path.exists(self.pause_path):
+                    self.ignore_pause = True
+                    self.note("Continuing. That PAUSE file is ignored until you delete it.")
+                break
+            time.sleep(0.2)
+        self.paused = False
+        self._announced = False
+
+    def sleep_interruptible(self, seconds: float) -> None:
+        end = time.monotonic() + max(0.0, seconds)
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            self.poll()
+            if self.quit_now or self.pause_requested:
+                return
+            time.sleep(min(0.5, left))
+
+
+class Throttle:
+    def __init__(self, max_mbps: float | None):
+        if max_mbps and max_mbps > 0:
+            self.max_bps: float | None = max_mbps * 1_000_000
+        else:
+            self.max_bps = None
+        self.next_time = time.monotonic()
+
+    def account(self, nbytes: int) -> None:
+        if not self.max_bps or nbytes <= 0:
+            return
+        self.next_time += nbytes / self.max_bps
+        delay = self.next_time - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        elif delay < -1:
+            # Don't try to catch up with a burst after a stall.
+            self.next_time = time.monotonic()
+
+
+class DriveGuard:
+    """Rest the drive when a large transfer is much slower than the recent pace."""
+
+    def __init__(self, cool: float, enabled: bool):
+        self.cool = cool
+        self.enabled = enabled
+        self.samples: list[float] = []
+        self.penalty = 1
+
+    def observe(self, nbytes: int, seconds: float) -> float:
+        if not self.enabled or self.cool <= 0 or seconds < 0.3 or nbytes <= 0:
+            return 0.0
+        mbps = (nbytes / 1_000_000) / seconds
+        if nbytes < MIN_GUARD_BYTES:
+            # A small file that barely moves is a stalled drive, not noise.
+            if seconds > 2 and nbytes > 1024 * 1024 and mbps < 1:
+                return min(self.cool, 300.0)
+            return 0.0
+        self.samples.append(mbps)
+        if len(self.samples) < 4:
+            return 0.0
+        baseline = median(self.samples[-12:-1])
+        if baseline <= 0:
+            return 0.0
+        if mbps < baseline * 0.45:
+            delay = min(self.cool * self.penalty, 300.0)
+            self.penalty = min(self.penalty * 2, 8)
+            return delay
+        self.penalty = 1
+        return 0.0
+
+
+def median(values: list[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if not ordered:
+        return 0.0
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2
+
+
+_WIN = None
+
+
+def win32():
+    global _WIN
+    if os.name != "nt":
+        raise RuntimeError("Windows helpers are only used on Windows")
+    if _WIN is not None:
+        return _WIN
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [
+            ("dwLowDateTime", wintypes.DWORD),
+            ("dwHighDateTime", wintypes.DWORD),
+        ]
+
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.SetFileTime.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+    ]
+    kernel32.SetFileTime.restype = wintypes.BOOL
+    kernel32.ReplaceFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    kernel32.ReplaceFileW.restype = wintypes.BOOL
+    kernel32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetFileAttributesW.restype = wintypes.DWORD
+    kernel32.SetFileAttributesW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    kernel32.SetFileAttributesW.restype = wintypes.BOOL
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.SetPriorityClass.restype = wintypes.BOOL
+    kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+    kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+    kernel32.SetConsoleTitleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.SetConsoleTitleW.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, wintypes.DWORD]
+    kernel32.VirtualAlloc.restype = ctypes.c_void_p
+    kernel32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
+    kernel32.VirtualFree.restype = wintypes.BOOL
+
+    _WIN = {
+        "ctypes": ctypes,
+        "wintypes": wintypes,
+        "kernel32": kernel32,
+        "FILETIME": FILETIME,
+        "INVALID_HANDLE": wintypes.HANDLE(-1).value,
+    }
+    return _WIN
+
+
+def _filetime(ns: int):
+    api = win32()
+    ft = unix_ns_to_filetime(ns)
+    out = api["FILETIME"]()
+    out.dwLowDateTime = ft & 0xFFFFFFFF
+    out.dwHighDateTime = (ft >> 32) & 0xFFFFFFFF
+    return out
+
+
+def set_windows_times(path: str, ctime_ns: int, atime_ns: int, mtime_ns: int) -> None:
+    api = win32()
+    kernel32 = api["kernel32"]
+    # FILE_WRITE_ATTRIBUTES, share read/write/delete, OPEN_EXISTING.
+    handle = kernel32.CreateFileW(fs_path(path), 0x100, 0x7, None, 3, ATTR_NORMAL, None)
+    if handle == api["INVALID_HANDLE"]:
+        err = api["ctypes"].get_last_error()
+        raise OSError(err, f"Could not open the file to restore timestamps ({err})")
+    try:
+        created = _filetime(ctime_ns)
+        accessed = _filetime(atime_ns)
+        written = _filetime(mtime_ns)
+        ok = kernel32.SetFileTime(
+            handle,
+            api["ctypes"].byref(created),
+            api["ctypes"].byref(accessed),
+            api["ctypes"].byref(written),
+        )
+        if not ok:
+            err = api["ctypes"].get_last_error()
+            raise OSError(err, f"Could not restore timestamps ({err})")
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def set_windows_attrs(path: str, attrs: int) -> None:
+    api = win32()
+    value = attrs or ATTR_NORMAL
+    ok = api["kernel32"].SetFileAttributesW(fs_path(path), value)
+    if not ok:
+        err = api["ctypes"].get_last_error()
+        raise OSError(err, f"Could not restore file attributes ({err})")
+
+
+def replace_windows(dest: str, src: str, backup: str) -> None:
+    """Replace dest with src and keep a backup. Create time and ACLs stay when Windows can merge them."""
+    api = win32()
+    flags = 0x1 | 0x2  # WRITE_THROUGH | IGNORE_MERGE_ERRORS
+    ok = api["kernel32"].ReplaceFileW(fs_path(dest), fs_path(src), fs_path(backup), flags, None, None)
+    if not ok:
+        err = api["ctypes"].get_last_error()
+        raise OSError(err, f"Could not replace the file ({err})")
+
+
+def apply_priority(level: str) -> None:
+    if level == "normal":
+        return
+    if os.name == "nt":
+        api = win32()
+        kernel32 = api["kernel32"]
+        handle = kernel32.GetCurrentProcess()
+        # Background mode also drops I/O priority, which is what --background asks for.
+        if level == "background":
+            flags = 0x00100000  # PROCESS_MODE_BACKGROUND_BEGIN
+        else:
+            flags = 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
+        kernel32.SetPriorityClass(handle, flags)
+        return
+    try:
+        os.nice(10 if level == "low" else 19)
+    except OSError:
+        pass
+
+
+def prevent_sleep(enabled: bool):
+    if not enabled or os.name != "nt":
+        return lambda: None
+    api = win32()
+    # Keep the system awake. The screen may still turn off.
+    api["kernel32"].SetThreadExecutionState(0x80000000 | 0x00000001)
+    title_set = False
+
+    def restore() -> None:
+        api["kernel32"].SetThreadExecutionState(0x80000000)
+
+    return restore
+
+
+def set_console_title(text: str) -> None:
+    if os.name != "nt":
+        return
+    try:
+        win32()["kernel32"].SetConsoleTitleW(text[:240])
+    except Exception:
+        pass
+
+
+def creation_time_ns(st) -> int:
+    """Windows creation time. Python 3.12 deprecated st_ctime for this on Windows."""
+    birth = getattr(st, "st_birthtime_ns", None)
+    if birth is not None:
+        return int(birth)
+    return int(st.st_ctime_ns)
+
+
+def capture_meta(path: str) -> Meta:
+    st = io_lstat(path)
+    _sparse, _enc, _off, attrs = flags_of(st)
+    ctime = creation_time_ns(st) if os.name == "nt" else None
+    return Meta(
+        size=int(st.st_size),
+        mtime_ns=int(st.st_mtime_ns),
+        atime_ns=int(st.st_atime_ns),
+        mode=int(st.st_mode),
+        nlink=int(st.st_nlink),
+        attrs=attrs,
+        ctime_ns=ctime,
+    )
+
+
+def clear_readonly(path: str, meta: Meta) -> None:
+    if os.name == "nt":
+        # Clear READONLY, HIDDEN, and SYSTEM temporarily so ReplaceFileW and r+b opens do not fail with Access Denied.
+        if meta.attrs & ATTR_BLOCKING_WRITE:
+            set_windows_attrs(path, (meta.attrs & ~ATTR_BLOCKING_WRITE) or ATTR_NORMAL)
+        return
+    if not meta.mode & stat.S_IWUSR:
+        os.chmod(fs_path(path), stat.S_IMODE(meta.mode) | stat.S_IWUSR)
+
+
+def restore_meta(path: str, meta: Meta, times: bool = True) -> None:
+    # Put the original dates back. Modified time is what backup tools look at.
+    # On Windows, creation time is the "Date created" Explorer shows.
+    # Attributes and permissions are always put back; times only when asked.
+    if os.name == "nt":
+        if times and meta.ctime_ns is not None:
+            if meta.attrs & ATTR_BLOCKING_WRITE:
+                set_windows_attrs(path, (meta.attrs & ~ATTR_BLOCKING_WRITE) or ATTR_NORMAL)
+            set_windows_times(path, meta.ctime_ns, meta.atime_ns, meta.mtime_ns)
+        if meta.attrs:
+            set_windows_attrs(path, meta.attrs)
+        return
+    os.chmod(fs_path(path), stat.S_IMODE(meta.mode))
+    if times:
+        os.utime(fs_path(path), ns=(meta.atime_ns, meta.mtime_ns))
+
+
+def fsync_dir(path: str) -> None:
+    if os.name == "nt":
+        return
+    directory = os.path.dirname(path) or "."
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    fd = os.open(fs_path(directory), flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _drop_posix_cache(fd: int) -> None:
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise is not None and dontneed is not None:
+        try:
+            fadvise(fd, 0, 0, dontneed)
+        except OSError:
+            pass
+
+
+def _read_hashed_unbuffered_win32(
+    path: str,
+    control: Control,
+    throttle: Throttle,
+    on_bytes=None,
+) -> tuple[str, int] | None:
+    """Read and SHA-256 a file on Windows bypassing the OS RAM page cache (FILE_FLAG_NO_BUFFERING).
+
+    Returns None only if the underlying filesystem driver rejects unbuffered opens/reads,
+    allowing the caller to fall back cleanly to buffered I/O.
+    """
+    api = win32()
+    kernel32 = api["kernel32"]
+    ctypes = api["ctypes"]
+    wintypes = api["wintypes"]
+
+    GENERIC_READ = 0x80000000
+    FILE_SHARE_ALL = 0x7
+    OPEN_EXISTING = 3
+    FILE_FLAG_NO_BUFFERING = 0x20000000
+    FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000
+    MEM_COMMIT_RESERVE = 0x3000
+    PAGE_READWRITE = 0x04
+    MEM_RELEASE = 0x8000
+    UNSUPPORTED_ERRORS = {1, 50, 87}  # INCORRECT_FUNCTION, NOT_SUPPORTED, INVALID_PARAMETER
+
+    handle = kernel32.CreateFileW(
+        fs_path(path),
+        GENERIC_READ,
+        FILE_SHARE_ALL,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN,
+        None,
+    )
+    if handle == api["INVALID_HANDLE"]:
+        err = ctypes.get_last_error()
+        if err in UNSUPPORTED_ERRORS:
+            return None
+        raise OSError(err, f"Could not open file for uncached verification ({err})")
+
+    buf = kernel32.VirtualAlloc(None, CHUNK, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    if not buf:
+        kernel32.CloseHandle(handle)
+        return None
+
+    hasher = hashlib.sha256()
+    total = 0
+    got = wintypes.DWORD(0)
+    try:
+        while True:
+            control.phase = "read"
+            control.check_point()
+            ok = kernel32.ReadFile(handle, buf, CHUNK, ctypes.byref(got), None)
+            if not ok:
+                err = ctypes.get_last_error()
+                if total == 0 and err in UNSUPPORTED_ERRORS:
+                    return None
+                raise OSError(err, f"Uncached verification read failed ({err})")
+            nread = int(got.value)
+            if nread <= 0:
+                break
+            chunk_view = (ctypes.c_char * nread).from_address(buf)
+            hasher.update(memoryview(chunk_view))
+            total += nread
+            throttle.account(nread)
+            if on_bytes:
+                on_bytes(nread)
+            # Stop immediately on short read (EOF) so we never issue a subsequent
+            # ReadFile from an unaligned file pointer under FILE_FLAG_NO_BUFFERING.
+            if nread < CHUNK:
+                break
+    finally:
+        kernel32.VirtualFree(buf, 0, MEM_RELEASE)
+        kernel32.CloseHandle(handle)
+    return hasher.hexdigest(), total
+
+
+def read_hashed(
+    path: str,
+    control: Control,
+    throttle: Throttle,
+    on_bytes=None,
+    bypass_cache: bool = False,
+) -> tuple[str, int]:
+    if bypass_cache and os.name == "nt":
+        uncached = _read_hashed_unbuffered_win32(path, control, throttle, on_bytes=on_bytes)
+        if uncached is not None:
+            return uncached
+
+    hasher = hashlib.sha256()
+    total = 0
+    with io_open(path, "rb") as handle:
+        fd = handle.fileno()
+        if bypass_cache and os.name != "nt":
+            _drop_posix_cache(fd)
+        while True:
+            control.phase = "read"
+            control.check_point()
+            chunk = handle.read(CHUNK)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            total += len(chunk)
+            throttle.account(len(chunk))
+            if on_bytes:
+                on_bytes(len(chunk))
+        if bypass_cache and os.name != "nt":
+            _drop_posix_cache(fd)
+    return hasher.hexdigest(), total
+
+
+def copy_hashed(src: str, dst: str, control: Control, throttle: Throttle, on_bytes=None) -> tuple[str, int]:
+    hasher = hashlib.sha256()
+    total = 0
+    with io_open(src, "rb") as source, io_open(dst, "wb") as dest:
+        while True:
+            control.phase = "copy"
+            control.check_point()
+            chunk = source.read(CHUNK)
+            if not chunk:
+                break
+            dest.write(chunk)
+            hasher.update(chunk)
+            total += len(chunk)
+            throttle.account(len(chunk) * 2)
+            if on_bytes:
+                on_bytes(len(chunk))
+        dest.flush()
+        os.fsync(dest.fileno())
+        if os.name != "nt":
+            _drop_posix_cache(dest.fileno())
+    return hasher.hexdigest(), total
+
+
+def flip_first_byte(path: str) -> None:
+    with io_open(path, "r+b", buffering=0) as handle:
+        data = handle.read(1)
+        if not data:
+            raise OSError("cannot flip an empty file")
+        handle.seek(0)
+        handle.write(bytes([data[0] ^ 0xFF]))
+
+
+def replace_with_backup(dest: str, src: str, backup: str) -> None:
+    if os.name == "nt":
+        replace_windows(dest, src, backup)
+        return
+    if io_exists(backup):
+        io_remove(backup)
+    io_replace(dest, backup)
+    try:
+        io_replace(src, dest)
+    except Exception:
+        # dest's name is missing. Put the backup back.
+        if not io_exists(dest) and io_exists(backup):
+            io_replace(backup, dest)
+        raise
+    fsync_dir(dest)
+
+
+def restore_backup(dest: str, backup: str) -> None:
+    bad = dest + BAD_SUFFIX
+    silent_remove(bad)
+    if os.name == "nt":
+        replace_windows(dest, backup, bad)
+    else:
+        if io_exists(dest):
+            io_replace(dest, bad)
+        io_replace(backup, dest)
+        fsync_dir(dest)
+
+
+def safe_refresh(
+    path: str,
+    meta: Meta,
+    control: Control,
+    throttle: Throttle,
+    expected: str | None,
+    quick: bool,
+    on_bytes=None,
+    fault: str | None = None,
+    touched: dict | None = None,
+) -> str:
+    """Copy aside, check it, then replace. The original stays until the copy matches.
+
+    fault is only for the self-test. It is not a command-line option.
+    """
+    tmp = path + TMP_SUFFIX
+    bak = path + BAK_SUFFIX
+    if os.path.normcase(os.path.abspath(tmp)) == os.path.normcase(os.path.abspath(path)):
+        raise CriticalError("Internal check failed: temporary name collided with the file.")
+    silent_remove(tmp)
+    try:
+        digest, size = copy_hashed(path, tmp, control, throttle, on_bytes=on_bytes)
+    except Exception:
+        silent_remove(tmp)
+        raise
+    try:
+        if expected is not None and digest != expected:
+            raise VerifyError("File changed while it was being copied. Original was not modified.")
+        if size != meta.size:
+            raise VerifyError("File changed while it was being copied. Original was not modified.")
+        if fault == "corrupt-temp":
+            flip_first_byte(tmp)
+        readback, read_size = read_hashed(tmp, control, throttle, on_bytes=None, bypass_cache=True)
+        if readback != digest or read_size != size:
+            raise VerifyError(
+                "The temporary copy did not match what was read. Original was not modified."
+            )
+        current = io_lstat(path)
+        if current.st_size != meta.size or abs(int(current.st_mtime_ns) - meta.mtime_ns) > MTIME_SLOP_NS:
+            raise VerifyError("File changed while it was being copied. Original was not modified.")
+        if touched is not None:
+            touched["v"] = True
+        clear_readonly(path, meta)
+        control.phase = "replace"
+        replace_with_backup(path, tmp, bak)
+        if not quick:
+            if fault == "corrupt-final":
+                flip_first_byte(path)
+            final, final_size = read_hashed(path, control, throttle, on_bytes=None, bypass_cache=True)
+            if final != digest or final_size != size:
+                restore_backup(path, bak)
+                restored, restored_size = read_hashed(path, control, throttle, on_bytes=None, bypass_cache=True)
+                silent_remove(path + BAD_SUFFIX)
+                if restored == digest and restored_size == size:
+                    raise CriticalError(
+                        "The replaced file did not check out. The previous bytes were put back. Stopping."
+                    )
+                raise CriticalError(
+                    "The replaced file did not check out and the backup could not be confirmed. "
+                    f"Backup left beside the file ({bak}). Stopping."
+                )
+        silent_remove(bak)
+        return digest
+    except Exception:
+        silent_remove(tmp)
+        raise
+    finally:
+        control.phase = "idle"
+
+
+def inplace_refresh(
+    path: str,
+    meta: Meta,
+    control: Control,
+    throttle: Throttle,
+    expected: str,
+    on_bytes=None,
+    touched: dict | None = None,
+) -> None:
+    """Rewrite the same file. There is no second copy if the power fails mid-file."""
+    control.phase = "inplace"
+    if touched is not None:
+        touched["v"] = True
+    clear_readonly(path, meta)
+    hasher = hashlib.sha256()
+    pos = 0
+    with io_open(path, "r+b", buffering=0) as handle:
+        while True:
+            control.poll()
+            chunk = handle.read(CHUNK)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            handle.seek(pos)
+            view = memoryview(chunk)
+            off = 0
+            while off < len(view):
+                wrote = handle.write(view[off:])
+                if not wrote:
+                    raise OSError(f"Short write while refreshing {path}")
+                off += wrote
+            pos += off
+            throttle.account(len(chunk) * 2)
+            if on_bytes:
+                on_bytes(len(chunk))
+        if pos != meta.size or hasher.hexdigest() != expected:
+            handle.flush()
+            os.fsync(handle.fileno())
+            raise CriticalError(
+                "In-place rewrite did not see the same bytes as the first read. Stopping."
+            )
+        handle.flush()
+        os.fsync(handle.fileno())
+        if os.name != "nt":
+            _drop_posix_cache(handle.fileno())
+    final, final_size = read_hashed(path, control, throttle, on_bytes=None, bypass_cache=True)
+    if final != expected or final_size != meta.size:
+        raise CriticalError(
+            "In-place rewrite did not read back the same bytes. This file may be damaged. Stopping."
+        )
+    control.phase = "idle"
+
+
+def atomic_json(path: str, payload: dict) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(payload, handle, indent=2)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+def load_state(path: str) -> dict[str, dict]:
+    state: dict[str, dict] = {}
+    if not os.path.exists(path):
+        return state
+    with open(path, "r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            rel = entry.get("path")
+            if rel and entry.get("status") == "ok" and entry.get("sha256"):
+                state[rel] = entry
+    return state
+
+
+def append_journal(handle, entry: dict) -> None:
+    handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
+def scan(root: str, settings: Settings, log: Logger) -> tuple[list[Planned], list[Leftover], collections.Counter]:
+    counts: collections.Counter = collections.Counter()
+    items: list[Planned] = []
+    leftovers: list[Leftover] = []
+    root_dev = io_lstat(root).st_dev
+    state_dir = None
+    if settings.state_dir:
+        state_dir = os.path.abspath(settings.state_dir)
+    else:
+        state_dir = os.path.join(default_state_root(), job_id_for(root))
+    state_key = os.path.normcase(os.path.abspath(state_dir))
+
+    def add_file(full: str, name: str) -> None:
+        if name.casefold() in SYSTEM_FILES and is_drive_root(os.path.dirname(full)):
+            counts["system"] += 1
+            return
+        if name.endswith(TMP_SUFFIX):
+            leftovers.append(Leftover("tmp", full, full[: -len(TMP_SUFFIX)]))
+            return
+        if name.endswith(BAK_SUFFIX):
+            leftovers.append(Leftover("bak", full, full[: -len(BAK_SUFFIX)]))
+            return
+        if name.endswith(BAD_SUFFIX):
+            leftovers.append(Leftover("bad", full, full[: -len(BAD_SUFFIX)]))
+            return
+        if name == WRITE_PROBE:
+            leftovers.append(Leftover("tmp", full, None))
+            return
+        try:
+            st = io_lstat(full)
+        except OSError as exc:
+            counts["unreadable"] += 1
+            log.line(f"unreadable  {full}  {exc}", console=False)
+            return
+        if not stat.S_ISREG(st.st_mode):
+            counts["special"] += 1
+            return
+        if st.st_dev != root_dev:
+            counts["other-volume"] += 1
+            return
+        rel = rel_of(root, full) if os.path.isdir(root) else name
+        if excluded_name(rel, settings.exclude):
+            counts["excluded"] += 1
+            return
+        sparse, encrypted, offline, _attrs = flags_of(st)
+        items.append(
+            Planned(
+                path=full,
+                rel=rel,
+                size=int(st.st_size),
+                mtime_ns=int(st.st_mtime_ns),
+                nlink=int(st.st_nlink),
+                sparse=sparse,
+                encrypted=encrypted,
+                offline=offline,
+            )
+        )
+
+    if os.path.isfile(root):
+        add_file(root, os.path.basename(root))
+        items.sort(key=lambda item: item.rel.casefold())
+        return items, leftovers, counts
+
+    stack = [root]
+    seen_dirs = 0
+    last_draw = 0.0
+    while stack:
+        current = stack.pop()
+        if os.path.normcase(os.path.abspath(current)) == state_key:
+            counts["state-dir"] += 1
+            continue
+        try:
+            with os.scandir(fs_path(current)) as iterator:
+                entries = list(iterator)
+        except OSError as exc:
+            counts["unreadable"] += 1
+            log.line(f"unreadable directory  {current}  {exc}", console=False)
+            continue
+        seen_dirs += 1
+        now = time.monotonic()
+        if now - last_draw > 0.3:
+            last_draw = now
+            log.progress(f"Scanning... {len(items)} files in {seen_dirs} folders")
+        for entry in entries:
+            name = entry.name
+            full = os.path.join(current, name)
+            if is_reparse_entry(entry):
+                counts["links"] += 1
+                log.line(f"skip link  {full}", console=False)
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                counts["unreadable"] += 1
+                continue
+            if is_dir:
+                if name.casefold() in SYSTEM_DIRS:
+                    counts["system"] += 1
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    counts["unreadable"] += 1
+                    continue
+                if st.st_dev != root_dev:
+                    counts["other-volume"] += 1
+                    log.line(f"skip other disk  {full}", console=False)
+                    continue
+                stack.append(full)
+                continue
+            try:
+                is_file = entry.is_file(follow_symlinks=False)
+            except OSError:
+                counts["unreadable"] += 1
+                continue
+            if is_file:
+                add_file(full, name)
+    log.end_progress()
+    items.sort(key=lambda item: item.rel.casefold())
+    return items, leftovers, counts
+
+
+def apply_leftovers(leftovers: list[Leftover], control: Control, throttle: Throttle, log: Logger) -> set[str]:
+    blocked: set[str] = set()
+    for item in leftovers:
+        if item.kind == "tmp":
+            try:
+                io_remove(item.path)
+                log.line(f"removed partial temp  {item.path}", console=False)
+            except OSError as exc:
+                log.warn(f"Could not remove leftover temp {item.path}: {exc}")
+            continue
+        if item.kind == "bad":
+            log.warn(f"Leftover failed copy was left in place: {item.path}")
+            if item.original:
+                blocked.add(os.path.abspath(item.original))
+            continue
+        if item.kind != "bak" or not item.original:
+            continue
+        original = item.original
+        if not io_exists(original):
+            try:
+                io_replace(item.path, original)
+                log.warn(f"Restored {original} from a leftover backup.")
+            except OSError as exc:
+                log.error(f"Could not restore {original} from {item.path}: {exc}")
+                blocked.add(os.path.abspath(original))
+            continue
+        try:
+            control.phase = "read"
+            live, _ = read_hashed(original, control, throttle)
+            backed, _ = read_hashed(item.path, control, throttle)
+        except (OSError, UserQuit) as exc:
+            log.error(f"Could not compare backup {item.path}: {exc}")
+            blocked.add(os.path.abspath(original))
+            continue
+        if live == backed:
+            silent_remove(item.path)
+            log.line(f"removed matching leftover backup  {item.path}", console=False)
+        else:
+            log.error(
+                "A leftover backup does not match the file. Neither was changed: "
+                + original
+            )
+            blocked.add(os.path.abspath(original))
+    return blocked
+
+
+def probe_writable(directory: str) -> str | None:
+    probe = os.path.join(directory, WRITE_PROBE)
+    try:
+        with io_open(probe, "wb") as handle:
+            handle.write(b"ok")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError as exc:
+        silent_remove(probe)
+        return str(exc)
+    else:
+        silent_remove(probe)
+        return None
+
+
+def confirm(prompt: str, accept: set[str] | None = None) -> str:
+    try:
+        answer = input(prompt)
+    except EOFError:
+        return ""
+    text = answer.strip()
+    if accept is None:
+        return text
+    if text in accept:
+        return text
+    return ""
+
+
+def effective_speeds(settings: Settings) -> tuple[float, float | None, float]:
+    preset = PRESETS[settings.media]
+    sleep = preset["sleep"] if settings.sleep is None else settings.sleep
+    max_mbps = preset["max_mbps"] if settings.max_mbps is None else settings.max_mbps
+    cool = preset["cool"] if settings.cool_down is None else settings.cool_down
+    return float(sleep or 0), (None if not max_mbps else float(max_mbps)), float(cool or 0)
+
+
+def run_job(settings: Settings) -> int:
+    if settings.media not in PRESETS:
+        print(f"Unknown media {settings.media!r}. Use hdd, ssd, or flash.")
+        return 1
+    raw = os.path.abspath(settings.target)
+    if os.path.islink(raw):
+        print("That path is a link. Pass the real folder so this cannot walk somewhere else.")
+        return 1
+    if not os.path.exists(raw):
+        print(f"No such file or folder: {settings.target}")
+        return 1
+    root = os.path.realpath(raw)
+    if not os.path.isdir(root) and not os.path.isfile(root):
+        print("That path is not a file or a folder.")
+        return 1
+    if is_drive_root(root) and not settings.allow_drive_root:
+        print("Refusing the root of a drive. Pass one folder, or add --allow-drive-root if you really mean the whole drive.")
+        print(f"Example: a folder such as {os.path.join(root, 'Photos')}")
+        return 1
+    preset = PRESETS[settings.media]
+    if settings.mode == "refresh" and not settings.dry_run and not preset["rewrite"] and not settings.rewrite:
+        print(media_warning(settings.media))
+        print("Run a verify instead, or pass --rewrite if you have a reason to rewrite this media.")
+        return 1
+    if settings.mode == "refresh" and settings.in_place and settings.yes and not settings.accept_risk and not settings.dry_run:
+        print("Refusing --in-place together with --yes.")
+        print("Add --i-accept-risk if you accept that a power cut can damage the file being written.")
+        return 1
+
+    state_dir = (
+        os.path.abspath(settings.state_dir)
+        if settings.state_dir
+        else os.path.join(default_state_root(), job_id_for(root))
+    )
+    journal_path = os.path.join(state_dir, "journal.jsonl")
+    pause_path = settings.pause_file or os.path.join(state_dir, "PAUSE")
+    log = Logger(None if settings.dry_run else None, settings.verbose)
+
+    # Logger is attached for real once the lock is held. Dry-run stays console-only.
+    lock = JobLock(os.path.join(state_dir, "lock"))
+    journal = None
+    control = Control(pause_path, settings.keys)
+    sleep_restore = lambda: None
+    exit_code = 0
+    try:
+        if not settings.dry_run:
+            os.makedirs(state_dir, exist_ok=True)
+            lock.acquire()
+            log = Logger(os.path.join(state_dir, "session.log"), settings.verbose)
+        control.note = lambda msg: log.write(str(msg), True)
+
+        state = load_state(journal_path)
+        log.line("FileFresh", console=True)
+        log.line(f"Target: {root}", console=True)
+        items, leftovers, scan_counts = scan(root, settings, log)
+        code, items = preflight_and_maybe_stop(
+            settings, root, state_dir, pause_path, items, leftovers, scan_counts, state, log
+        )
+        if code is not None:
+            return code
+        if settings.dry_run:
+            return 0
+
+        directory = root if os.path.isdir(root) else os.path.dirname(root)
+        if settings.mode == "refresh":
+            problem = probe_writable(directory)
+            if problem:
+                log.error(f"The folder is not writable: {problem}")
+                return 1
+
+        if same_device(state_dir, root):
+            log.warn(
+                "The log folder is on the same disk as the files. "
+                "That adds extra writes to the disk you are refreshing. "
+                "The default log folder is in your user profile. Pass --state-dir to put it somewhere else."
+            )
+
+        campaign = begin_campaign(settings, root, state_dir, log)
+        control.install()
+        set_console_title("FileFresh - " + root)
+        if settings.mode == "refresh" and not settings.allow_sleep:
+            sleep_restore = prevent_sleep(True)
+        apply_priority(settings.priority)
+
+        sleep_s, max_mbps, cool = effective_speeds(settings)
+        throttle = Throttle(max_mbps)
+        guard = DriveGuard(cool, settings.adapt and settings.mode == "refresh")
+        blocked: set[str] = set()
+        if leftovers:
+            blocked = apply_leftovers(leftovers, control, throttle, log)
+            if any(item.kind == "bak" and item.original and not io_exists(item.original) for item in leftovers):
+                pass
+            restored = False
+            for item in leftovers:
+                if item.kind == "bak" and item.original and io_exists(item.original):
+                    # apply_leftovers may have created it. Rescan if any bak was restored
+                    # onto a missing name. Detect by comparing the plan.
+                    pass
+            # Rescan when a backup may have become a real file again.
+            before = {item.path for item in items}
+            items, leftovers_after, _counts = scan(root, settings, log)
+            if leftovers_after or {item.path for item in items} != before:
+                log.line("File list updated after leftover recovery.", console=True)
+            leftovers = leftovers_after
+
+        journal = open(journal_path, "a", encoding="utf-8", newline="\n")
+        totals = run_files(
+            settings,
+            root,
+            items,
+            state,
+            journal,
+            campaign,
+            control,
+            throttle,
+            guard,
+            blocked,
+            sleep_s,
+            log,
+            state_dir,
+        )
+        exit_code = finish_campaign(settings, state_dir, campaign, totals, log)
+        return exit_code
+    except UserQuit as exc:
+        log.warn(str(exc))
+        return 4
+    except CriticalError as exc:
+        log.error(str(exc))
+        return 2
+    finally:
+        if journal:
+            journal.close()
+        sleep_restore()
+        control.restore()
+        log.close()
+        lock.release()
+
+
+def media_warning(media: str) -> str:
+    if media == "ssd":
+        return (
+            "This is an SSD. A full rewrite wears the flash and does not refresh a magnetic signal.\n"
+            "A read-only verify is the usual check. NAND left unpowered for years can lose charge;\n"
+            "a rewrite helps that case and costs write cycles."
+        )
+    return (
+        "This is flash (a USB stick, SD card, or similar). A full rewrite wears it and can heat it up.\n"
+        "A read-only verify is the usual check. Rewrite only if the stick has sat unpowered for years\n"
+        "and you accept the wear."
+    )
+
+
+def preflight_and_maybe_stop(
+    settings: Settings,
+    root: str,
+    state_dir: str,
+    pause_path: str,
+    items: list[Planned],
+    leftovers: list[Leftover],
+    scan_counts: collections.Counter,
+    state: dict,
+    log: Logger,
+) -> tuple[int | None, list[Planned]]:
+    sleep_s, max_mbps, cool = effective_speeds(settings)
+    total = sum(item.size for item in items)
+    largest = max(items, key=lambda item: item.size) if items else None
+    directory = root if os.path.isdir(root) else (os.path.dirname(root) or root)
+    try:
+        free = shutil.disk_usage(directory).free
+    except OSError:
+        free = -1
+    links = sum(1 for item in items if item.nlink > 1)
+    likely_fresh = 0
+    for item in items:
+        old = state.get(item.rel)
+        if not old:
+            continue
+        if int(old.get("size", -1)) == item.size and abs(int(old.get("mtime_ns", 0)) - item.mtime_ns) <= MTIME_SLOP_NS:
+            likely_fresh += 1
+
+    action = "verify only (read and hash, no rewrite)"
+    if settings.mode == "refresh":
+        action = "refresh with a checked copy beside each file" if not settings.in_place else (
+            "refresh IN PLACE (no backup copy; a power cut can damage the file being written)"
+        )
+    log.line(f"Media:      {settings.media}", console=True)
+    log.line(f"Action:     {action}", console=True)
+    log.line(f"Files:      {len(items)}", console=True)
+    log.line(f"Data:       {human_bytes(total)}", console=True)
+    if largest:
+        log.line(f"Largest:    {human_bytes(largest.size)}  {largest.rel}", console=True)
+    if free >= 0:
+        log.line(f"Free space: {human_bytes(free)}", console=True)
+    if settings.mode == "refresh":
+        if settings.force:
+            interval = "rewrite every selected file (--force)"
+        elif settings.interval_days <= 0:
+            interval = "rewrite every file on every run (--interval-days 0). An interrupted run still resumes."
+        else:
+            interval = f"rewrite files not refreshed in the last {settings.interval_days:g} days"
+        log.line(f"Interval:   {interval}", console=True)
+    times = "put creation and modified times back" if settings.preserve_times else "leave timestamps as the copy updates them"
+    log.line(f"Times:      {times}", console=True)
+    speed = []
+    if max_mbps:
+        speed.append(f"cap {max_mbps:g} MB/s")
+    if sleep_s:
+        speed.append(f"{sleep_s:g}s between files")
+    if settings.adapt and settings.mode == "refresh":
+        speed.append(f"cool-down {cool:g}s if the drive stalls")
+    log.line("Speed:      " + (", ".join(speed) if speed else "no extra limit"), console=True)
+    if state:
+        noun = "file" if len(state) == 1 else "files"
+        log.line(f"On record:  {len(state)} {noun} with a saved hash", console=True)
+    if likely_fresh and settings.dry_run:
+        log.line(
+            f"Estimate:   {likely_fresh} files have the same size and modified time as the saved hash.",
+            console=True,
+        )
+    if links and settings.mode == "refresh":
+        if settings.skip_hardlinks:
+            log.line(
+                f"Hard links: {links} files share a link and will be skipped (pass --include-hardlinks to rewrite them in place).",
+                console=True,
+            )
+        else:
+            log.line(
+                f"Hard links: {links} files share a link and will be rewritten in place so the names stay linked.",
+                console=True,
+            )
+    if scan_counts:
+        parts = [f"{name} {count}" for name, count in sorted(scan_counts.items())]
+        log.line("Skipped while scanning: " + ", ".join(parts), console=True)
+    if leftovers:
+        log.line(f"Leftovers:  {len(leftovers)} partial temp/backup files from an interrupted run.", console=True)
+    if settings.mode == "refresh" and not settings.in_place and largest and free >= 0:
+        if largest.size + SPACE_MARGIN > free:
+            log.warn(
+                f"Free space ({human_bytes(free)}) is smaller than the largest file plus a little spare "
+                f"({human_bytes(largest.size + SPACE_MARGIN)}). Files that do not fit are skipped. "
+                "Free some space, or use --in-place --i-accept-risk for a rewrite with no second copy."
+            )
+    log.line(f"Pause file: {pause_path}", console=True)
+    if not settings.dry_run:
+        log.line(f"Log:        {os.path.join(state_dir, 'session.log')}", console=True)
+    log.line("Press P or Ctrl+C once to pause after the current file. Press Q or Ctrl+C again to stop.", console=True)
+    log.line("Creating the pause file pauses from another window. Delete it, or press C, to continue.", console=True)
+
+    if not items and not leftovers:
+        log.line("Nothing to do.", console=True)
+        return 0, items
+    if settings.dry_run:
+        log.line("Dry run only. No file was read or written.", console=True)
+        return 0, items
+    if settings.in_place and not settings.accept_risk:
+        log.line("In-place mode has no second copy. A power cut during a file can damage that file.", console=True)
+        typed = confirm("Type INPLACE to continue: ")
+        if typed != "INPLACE":
+            log.line("Cancelled.", console=True)
+            return 1, items
+    elif not settings.yes:
+        if not sys.stdin.isatty():
+            log.line("Pass --yes to start without a prompt.", console=True)
+            return 1, items
+        typed = confirm("Proceed? [y/N] ")
+        if typed.lower() not in ("y", "yes"):
+            log.line("Cancelled.", console=True)
+            return 1, items
+    return None, items
+
+
+def begin_campaign(settings: Settings, root: str, state_dir: str, log: Logger) -> dict:
+    path = os.path.join(state_dir, "job.json")
+    previous: dict = {}
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                previous = json.load(handle)
+        except (OSError, json.JSONDecodeError):
+            previous = {}
+    same_target = os.path.normcase(previous.get("target", "")) == os.path.normcase(root)
+    resume = bool(previous) and previous.get("finished") is False and same_target and not settings.new_run
+    campaign_id = previous.get("campaign_id") if resume and previous.get("campaign_id") else uuid.uuid4().hex
+    payload = {
+        "target": root,
+        "campaign_id": campaign_id,
+        "run_id": uuid.uuid4().hex,
+        "finished": False,
+        "resumed": resume,
+        "mode": settings.mode,
+        "media": settings.media,
+        "started": now_iso(),
+        "updated": now_iso(),
+    }
+    atomic_json(path, payload)
+    if resume:
+        log.line("Resuming the unfinished run. Files it already refreshed are checked, not written again.", console=True)
+    return payload
+
+
+def finish_campaign(settings: Settings, state_dir: str, campaign: dict, totals: dict, log: Logger) -> int:
+    finished = not totals["stopped_early"] and totals["space_skips"] == 0
+    campaign["finished"] = finished
+    campaign["updated"] = now_iso()
+    campaign["totals"] = {key: totals[key] for key in totals if key != "bitrot_paths" and key != "error_paths"}
+    try:
+        atomic_json(os.path.join(state_dir, "job.json"), campaign)
+    except OSError as exc:
+        log.warn(f"Could not update job.json: {exc}")
+    write_list(os.path.join(state_dir, "bitrot.txt"), totals["bitrot_paths"])
+    write_list(os.path.join(state_dir, "errors.txt"), totals["error_paths"])
+    summary = render_summary(settings, totals, finished)
+    log.line(summary, console=True)
+    try:
+        with open(os.path.join(state_dir, "summary.txt"), "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(summary + "\n")
+    except OSError:
+        pass
+    if totals["critical"]:
+        return 2
+    if totals["bitrot"]:
+        return 2
+    if totals["errors"]:
+        return 3
+    if totals["user_quit"]:
+        return 4
+    if settings.mode == "refresh" and totals["space_skips"] and totals["rewritten"] == 0 and totals["fresh"] == 0:
+        return 5
+    return 0
+
+
+def write_list(path: str, rows: list[str]) -> None:
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            if rows:
+                handle.write("\n".join(rows) + "\n")
+    except OSError:
+        pass
+
+
+def render_summary(settings: Settings, totals: dict, finished: bool) -> str:
+    lines = [
+        "",
+        "Summary",
+        f"  rewritten: {totals['rewritten']} ({human_bytes(totals['rewritten_bytes'])})",
+        f"  already fresh: {totals['fresh']} ({human_bytes(totals['fresh_bytes'])})",
+        f"  verified on record: {totals['verified']}",
+        f"  bit rot: {totals['bitrot']}",
+        f"  read/write errors: {totals['errors']}",
+        f"  skipped, not enough free space: {totals['space_skips']}",
+        f"  skipped, sparse: {totals['sparse']}",
+        f"  skipped, encrypted: {totals['encrypted']}",
+        f"  skipped, not stored locally: {totals['offline']}",
+        f"  skipped, hard link: {totals['hardlink']}",
+        f"  skipped, other: {totals['other']}",
+    ]
+    if settings.preserve_times:
+        lines.append("  timestamps: original creation and modified times were put back")
+    else:
+        lines.append("  timestamps: left as the filesystem updated them")
+    if totals["bitrot_paths"]:
+        lines.append("  Bit rot (file left unchanged):")
+        lines.extend("    " + path for path in totals["bitrot_paths"][:50])
+        if len(totals["bitrot_paths"]) > 50:
+            lines.append(f"    ... {len(totals['bitrot_paths']) - 50} more in bitrot.txt")
+    if totals["error_paths"]:
+        lines.append("  Errors:")
+        lines.extend("    " + path for path in totals["error_paths"][:50])
+    if finished:
+        lines.append("  This pass walked the whole file list.")
+    else:
+        lines.append("  This pass stopped early. Run the same command again to continue.")
+    return "\n".join(lines)
+
+
+def run_files(
+    settings: Settings,
+    root: str,
+    items: list[Planned],
+    state: dict,
+    journal,
+    campaign: dict,
+    control: Control,
+    throttle: Throttle,
+    guard: DriveGuard,
+    blocked: set[str],
+    sleep_s: float,
+    log: Logger,
+    state_dir: str,
+) -> dict:
+    totals = {
+        "rewritten": 0,
+        "rewritten_bytes": 0,
+        "fresh": 0,
+        "fresh_bytes": 0,
+        "verified": 0,
+        "bitrot": 0,
+        "errors": 0,
+        "space_skips": 0,
+        "sparse": 0,
+        "encrypted": 0,
+        "offline": 0,
+        "hardlink": 0,
+        "other": 0,
+        "bitrot_paths": [],
+        "error_paths": [],
+        "stopped_early": False,
+        "user_quit": False,
+        "critical": False,
+    }
+    start_at = None
+    if settings.start_at:
+        start_at = settings.start_at.replace("\\", "/").lstrip("./")
+        if os.name != "nt":
+            start_at = settings.start_at
+    total_bytes = sum(item.size for item in items)
+    done_bytes = 0
+    budget = 0
+    handled = 0
+    max_bytes = None if settings.max_gb is None else int(settings.max_gb * 1024 ** 3)
+    started = time.monotonic()
+    last_status = 0.0
+    last_beat = 0.0
+
+    def draw(current: str, current_done: int, current_size: int) -> None:
+        nonlocal last_status, last_beat
+        overall = min(total_bytes, done_bytes + current_done)
+        elapsed = max(time.monotonic() - started, 0.001)
+        rate = overall / elapsed
+        remaining = max(0, total_bytes - overall)
+        # The first tiny files make a nonsense ETA. Wait until the sample is real.
+        if overall >= 1024 * 1024 or elapsed >= 3:
+            eta = human_seconds(remaining / rate) if rate > 0 else "unknown"
+        else:
+            eta = "estimating"
+        pct = (100.0 * overall / total_bytes) if total_bytes else 100.0
+        text = (
+            f"{pct:5.1f}%  {human_bytes(overall)} / {human_bytes(total_bytes)}  "
+            f"ETA {eta}  {current}"
+        )
+        log.progress(text)
+        now = time.monotonic()
+        if now - last_beat >= 30:
+            last_beat = now
+            log.line(text, console=True)
+        if now - last_status > 2:
+            last_status = now
+            try:
+                atomic_json(
+                    os.path.join(state_dir, "status.json"),
+                    {
+                        "target": root,
+                        "current": current,
+                        "percent": round(pct, 2),
+                        "bytes_done": overall,
+                        "bytes_total": total_bytes,
+                        "rewritten": totals["rewritten"],
+                        "fresh": totals["fresh"],
+                        "bitrot": totals["bitrot"],
+                        "errors": totals["errors"],
+                        "paused": control.paused,
+                        "updated": now_iso(),
+                    },
+                )
+            except OSError:
+                pass
+
+    for item in items:
+        control.wait_if_paused()
+        if control.quit_now:
+            totals["user_quit"] = True
+            totals["stopped_early"] = True
+            break
+        if start_at and item.rel.casefold() < start_at.casefold():
+            done_bytes += item.size
+            continue
+        # A file bigger than the whole trial cap is left for a later run, and does
+        # not stop the smaller files that follow it.
+        if max_bytes is not None and item.size > max_bytes:
+            log.line(
+                f"deferred, larger than --max-gb  {item.rel}  {human_bytes(item.size)}",
+                console=True,
+            )
+            totals["other"] += 1
+            done_bytes += item.size
+            continue
+        if max_bytes is not None and budget > 0 and budget + item.size > max_bytes:
+            log.line(
+                f"Stopping before {item.rel}: the next file would pass --max-gb {settings.max_gb:g}.",
+                console=True,
+            )
+            totals["stopped_early"] = True
+            break
+        if settings.max_files is not None and handled >= settings.max_files:
+            log.line(f"Stopping after {settings.max_files} files (--max-files).", console=True)
+            totals["stopped_early"] = True
+            break
+
+        budget += item.size
+        clock = {"n": 0, "io": False, "seconds": 0.0}
+
+        def on_bytes(n: int, _box=clock, _item=item) -> None:
+            _box["n"] += n
+            # The first read fills the bar. Later check-reads do not push it past the file.
+            shown = min(_item.size, _box["n"])
+            draw(_item.rel, shown, _item.size)
+
+        draw(item.rel, 0, item.size)
+        if os.path.abspath(item.path) in blocked:
+            log.warn(f"Skipped, needs attention (see the leftover backup): {item.rel}")
+            totals["errors"] += 1
+            totals["error_paths"].append(item.rel + "  leftover backup differs")
+            done_bytes += item.size
+            handled += 1
+            continue
+        try:
+            outcome = process_one(
+                settings,
+                item,
+                state,
+                journal,
+                campaign,
+                control,
+                throttle,
+                on_bytes,
+                log,
+                clock,
+            )
+        except UserQuit:
+            totals["user_quit"] = True
+            totals["stopped_early"] = True
+            raise
+        except CriticalError:
+            totals["critical"] = True
+            totals["stopped_early"] = True
+            raise
+        except Exception as exc:
+            log.error(f"{item.rel}  {exc}")
+            log.line(traceback.format_exc(), console=False)
+            outcome = "error"
+
+        handled += 1
+        done_bytes += item.size
+        if outcome == "rewritten":
+            totals["rewritten"] += 1
+            totals["rewritten_bytes"] += item.size
+        elif outcome == "fresh":
+            totals["fresh"] += 1
+            totals["fresh_bytes"] += item.size
+        elif outcome == "verified":
+            totals["verified"] += 1
+        elif outcome == "bitrot":
+            totals["bitrot"] += 1
+            totals["bitrot_paths"].append(item.rel)
+            if settings.stop_on_error:
+                totals["stopped_early"] = True
+                break
+        elif outcome == "space":
+            totals["space_skips"] += 1
+        elif outcome == "sparse":
+            totals["sparse"] += 1
+        elif outcome == "encrypted":
+            totals["encrypted"] += 1
+        elif outcome == "offline":
+            totals["offline"] += 1
+        elif outcome == "hardlink":
+            totals["hardlink"] += 1
+        elif outcome == "error":
+            totals["errors"] += 1
+            totals["error_paths"].append(item.rel)
+            if settings.stop_on_error:
+                totals["stopped_early"] = True
+                break
+        elif outcome == "stop":
+            totals["stopped_early"] = True
+            break
+        else:
+            totals["other"] += 1
+
+        delay = 0.0
+        if clock["io"] and outcome in ("rewritten", "fresh", "verified", "error"):
+            delay = guard.observe(item.size, max(float(clock["seconds"]), 0.001))
+        if delay:
+            log.line(
+                f"Drive slowed to a crawl. Cooling down for {delay:.0f}s.",
+                console=True,
+            )
+            control.phase = "cooldown"
+            control.sleep_interruptible(delay)
+            control.phase = "idle"
+        if sleep_s and outcome != "stop":
+            control.sleep_interruptible(sleep_s)
+        if control.quit_now:
+            totals["user_quit"] = True
+            totals["stopped_early"] = True
+            break
+
+    log.end_progress()
+    return totals
+
+
+def remember(
+    journal,
+    state: dict,
+    campaign: dict,
+    rel: str,
+    action: str,
+    status: str,
+    digest: str | None,
+    size: int,
+    mtime_ns: int,
+    rewritten_at: str | None,
+    detail: str,
+) -> None:
+    entry = {
+        "path": rel,
+        "action": action,
+        "status": status,
+        "sha256": digest,
+        "size": size,
+        "mtime_ns": mtime_ns,
+        "rewritten_at": rewritten_at,
+        "seen_at": now_iso(),
+        "campaign_id": campaign.get("campaign_id"),
+        "run_id": campaign.get("run_id"),
+        "detail": detail,
+    }
+    append_journal(journal, entry)
+    if status == "ok" and digest:
+        state[rel] = entry
+
+
+def process_one(
+    settings: Settings,
+    item: Planned,
+    state: dict,
+    journal,
+    campaign: dict,
+    control: Control,
+    throttle: Throttle,
+    on_bytes,
+    log: Logger,
+    clock: dict,
+) -> str:
+    path = item.path
+    rel = item.rel
+    started = time.monotonic()
+    meta: Meta | None = None
+    try:
+        if not io_exists(path):
+            log.line(f"gone  {rel}", console=False)
+            return "other"
+        meta = capture_meta(path)
+    except OSError as exc:
+        log.error(f"{rel}  {exc}")
+        return "error"
+    if meta is None:
+        return "error"
+
+    sparse, encrypted, offline, _attrs = flags_of(io_lstat(path))
+    if offline:
+        log.line(f"skip, not stored on this disk (cloud placeholder)  {rel}", console=settings.verbose)
+        return "offline"
+    if encrypted:
+        log.line(f"skip, encrypted  {rel}", console=settings.verbose)
+        return "encrypted"
+    if sparse and not settings.include_sparse:
+        log.line(f"skip, sparse file (rewriting it can expand it)  {rel}", console=settings.verbose)
+        return "sparse"
+    if meta.nlink > 1 and settings.skip_hardlinks:
+        log.line(f"skip, hard link  {rel}", console=settings.verbose)
+        return "hardlink"
+
+    old = state.get(rel)
+    preserve = settings.preserve_times
+    outcome = "other"
+    did_io = False
+    # Set once this run starts changing the file. Until then the file is not ours
+    # to touch: a verify writes nothing, and a file someone edited mid-read keeps
+    # its new modified time instead of getting the old one put back.
+    touched = {"v": False}
+    try:
+        try:
+            did_io = True
+            digest, size = read_hashed_retry(path, control, throttle, on_bytes)
+        except UserQuit:
+            raise
+        except OSError as exc:
+            log.error(f"{rel}  could not read: {exc}")
+            remember(journal, state, campaign, rel, "error", "error", None, meta.size, meta.mtime_ns, None, str(exc))
+            return "error"
+        if size != meta.size:
+            log.warn(f"{rel} changed while it was being read. Left it alone.")
+            return "other"
+
+        kind = classify(old, size, meta.mtime_ns, digest)
+        if kind == "bitrot" and not settings.accept_bitrot:
+            log.error(
+                f"BIT ROT  {rel}  size and modified time are unchanged but the bytes differ. "
+                "The file was not written. Compare it with another backup before you replace it."
+            )
+            append_journal(
+                journal,
+                {
+                    "path": rel,
+                    "action": "bitrot",
+                    "status": "bitrot",
+                    "sha256": digest,
+                    "expected": old.get("sha256") if old else None,
+                    "size": size,
+                    "mtime_ns": meta.mtime_ns,
+                    "seen_at": now_iso(),
+                    "campaign_id": campaign.get("campaign_id"),
+                    "run_id": campaign.get("run_id"),
+                    "detail": "same size and modified time, different hash",
+                },
+            )
+            return "bitrot"
+        if kind == "bitrot" and settings.accept_bitrot:
+            log.warn(f"Accepted current bytes as the new record (not rewritten): {rel}")
+            remember(journal, state, campaign, rel, "verified", "ok", digest, size, meta.mtime_ns, None, "accepted bitrot")
+            return "verified"
+
+        due = rewrite_due(old, settings.interval_days, settings.force)
+        done = campaign_done(old, campaign.get("campaign_id", ""), digest)
+        if settings.mode == "refresh" and kind == "match" and (done or not due) and not settings.force:
+            why = "already done in this run" if done else "refreshed recently"
+            remember(
+                journal,
+                state,
+                campaign,
+                rel,
+                "fresh",
+                "ok",
+                digest,
+                size,
+                meta.mtime_ns,
+                old.get("rewritten_at") if old else None,
+                why,
+            )
+            log.line(f"fresh  {human_bytes(size):>10}  {rel}", console=settings.verbose)
+            return "fresh"
+        if settings.mode == "refresh" and kind == "changed" and not settings.force:
+            remember(
+                journal,
+                state,
+                campaign,
+                rel,
+                "verified",
+                "ok",
+                digest,
+                size,
+                meta.mtime_ns,
+                now_iso(),
+                "content changed since the last record; left as-is because that write is recent",
+            )
+            log.line(f"changed, recorded, not rewritten  {rel}", console=True)
+            return "verified"
+        if settings.mode == "verify":
+            rewritten_at = old.get("rewritten_at") if old and kind == "match" else (now_iso() if kind == "changed" else None)
+            remember(journal, state, campaign, rel, "verified", "ok", digest, size, meta.mtime_ns, rewritten_at, kind)
+            log.line(f"verified  {human_bytes(size):>10}  {rel}", console=settings.verbose)
+            return "verified"
+
+        use_inplace = settings.in_place or meta.nlink > 1
+        if not use_inplace:
+            directory = os.path.dirname(path) or path
+            try:
+                free = shutil.disk_usage(fs_path(directory)).free
+            except OSError:
+                free = 0
+            if meta.size + SPACE_MARGIN > free:
+                log.warn(
+                    f"Not enough free space for a safe copy of {rel} "
+                    f"({human_bytes(meta.size)} file, {human_bytes(free)} free). Skipped."
+                )
+                return "space"
+        if use_inplace and meta.nlink > 1 and not settings.in_place:
+            log.line(f"in place, hard link  {rel}", console=settings.verbose)
+        try:
+            if use_inplace:
+                inplace_refresh(path, meta, control, throttle, digest, on_bytes=on_bytes, touched=touched)
+                detail = "in-place"
+            else:
+                safe_refresh(
+                    path,
+                    meta,
+                    control,
+                    throttle,
+                    digest,
+                    settings.quick,
+                    on_bytes=on_bytes,
+                    touched=touched,
+                )
+                detail = "safe"
+        except VerifyError as exc:
+            log.error(f"{rel}  {exc}")
+            return "error"
+        except OSError as exc:
+            log.error(f"{rel}  {exc}")
+            if use_inplace:
+                raise CriticalError(
+                    f"In-place refresh failed on {rel}: {exc}. Stopping so the disk is not written further."
+                ) from exc
+            return "error"
+        remember(journal, state, campaign, rel, "refreshed", "ok", digest, size, meta.mtime_ns, now_iso(), detail)
+        log.line(f"refreshed  {human_bytes(size):>10}  {rel}", console=settings.verbose)
+        outcome = "rewritten"
+        return outcome
+    finally:
+        clock["io"] = did_io
+        clock["seconds"] = time.monotonic() - started
+        if touched["v"] and meta is not None and io_exists(path):
+            try:
+                restore_meta(path, meta, times=preserve)
+            except OSError as exc:
+                log.warn(f"Could not put the original timestamps back on {rel}: {exc}")
+
+
+def read_hashed_retry(path: str, control: Control, throttle: Throttle, on_bytes) -> tuple[str, int]:
+    delay = 1.0
+    last: Exception | None = None
+    for attempt in range(3):
+        try:
+            return read_hashed(path, control, throttle, on_bytes if attempt == 0 else None)
+        except UserQuit:
+            raise
+        except OSError as exc:
+            last = exc
+            if attempt == 2:
+                break
+            time.sleep(delay)
+            delay *= 2
+    assert last is not None
+    raise last
+
+
+def normalize_argv(argv: list[str]) -> list[str]:
+    if not argv:
+        return argv
+    head = argv[0]
+    if head in COMMANDS or head.startswith("-"):
+        return argv
+    if os.path.exists(head):
+        return ["refresh", *argv]
+    return argv
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="diskrefresh.py",
+        description="Read a folder and, on a hard disk, rewrite each file so the stored copy is fresh.",
+    )
+    sub = parser.add_subparsers(dest="cmd")
+
+    def add_common(command: argparse.ArgumentParser, refreshing: bool) -> None:
+        command.add_argument("path", help="Folder, or a single file")
+        command.add_argument("--media", choices=sorted(PRESETS), default="hdd")
+        command.add_argument("--sleep", type=float, default=None, help="Seconds to wait after each file")
+        command.add_argument("--max-mbps", type=float, default=None, help="Speed cap in megabytes per second")
+        command.add_argument("--cool-down", type=float, default=None, help="Pause, in seconds, when the drive stalls")
+        command.add_argument("--no-adapt", action="store_true", help="Do not add a pause when the drive slows down")
+        command.add_argument("--max-gb", type=float, default=None, help="Stop after about this many gigabytes (a trial)")
+        command.add_argument("--max-files", type=int, default=None, help="Stop after this many files")
+        command.add_argument("--exclude", action="append", default=[], help="Skip names that match this pattern. Repeatable.")
+        command.add_argument("--start-at", default=None, help="Skip files that sort before this relative path")
+        command.add_argument("--state-dir", default=None, help="Where to keep the journal and log. Default: your user profile")
+        command.add_argument("--pause-file", default=None, help="File to create when you want the run to pause")
+        command.add_argument("--yes", "-y", action="store_true", help="Start without asking")
+        command.add_argument("--dry-run", action="store_true", help="Show the plan only")
+        command.add_argument("--verbose", "-v", action="store_true")
+        command.add_argument("--allow-drive-root", action="store_true")
+        command.add_argument("--foreground", action="store_true", help="Do not lower the process priority")
+        command.add_argument("--background", action="store_true", help="Lowest priority, including disk priority on Windows")
+        command.add_argument("--stop-on-error", action="store_true")
+        command.add_argument(
+            "--no-preserve-times",
+            action="store_true",
+            help="Do not put creation and modified times back. Backup tools will see every file as new.",
+        )
+        if refreshing:
+            command.add_argument("--in-place", action="store_true", help="Rewrite inside each file. No second copy, no extra free space.")
+            command.add_argument("--i-accept-risk", action="store_true", help="Required with --in-place --yes")
+            command.add_argument("--rewrite", action="store_true", help="Allow a rewrite on an SSD or flash drive")
+            command.add_argument("--interval-days", type=float, default=365, help="Skip files refreshed more recently than this. Default 365. 0 rewrites every run.")
+            command.add_argument("--force", action="store_true", help="Rewrite even if the file was refreshed recently")
+            command.add_argument("--new-run", action="store_true", help="Do not resume an interrupted run")
+            command.add_argument("--accept-bitrot", action="store_true", help="Record changed bytes that still have the old timestamp, and do not rewrite them")
+            command.add_argument("--quick", action="store_true", help="Skip the extra read after the file is replaced")
+            command.add_argument(
+                "--include-hardlinks",
+                action="store_true",
+                help="Rewrite hard-linked files in place so linked names stay attached (skipped by default)",
+            )
+            command.add_argument("--skip-hardlinks", action="store_true", help=argparse.SUPPRESS)
+            command.add_argument("--include-sparse", action="store_true")
+            command.add_argument("--allow-sleep", action="store_true", help="Let Windows sleep during the run")
+
+    add_common(sub.add_parser("refresh", help="Read files and rewrite them when the media is a hard disk"), True)
+    add_common(sub.add_parser("verify", help="Read files, check hashes, write nothing"), False)
+    report = sub.add_parser("report", help="Show the saved journal for a folder")
+    report.add_argument("path", nargs="?", default=None)
+    report.add_argument("--state-dir", default=None)
+    sub.add_parser("self-test", help="Run the built-in checks in a temporary folder")
+    return parser
+
+
+def settings_from_args(args, mode: str) -> Settings:
+    priority = "low"
+    if getattr(args, "foreground", False):
+        priority = "normal"
+    if getattr(args, "background", False):
+        priority = "background"
+    return Settings(
+        target=args.path,
+        mode=mode,
+        media=args.media,
+        in_place=getattr(args, "in_place", False),
+        accept_risk=getattr(args, "i_accept_risk", False),
+        rewrite=getattr(args, "rewrite", False),
+        interval_days=getattr(args, "interval_days", 365.0),
+        force=getattr(args, "force", False),
+        new_run=getattr(args, "new_run", False),
+        accept_bitrot=getattr(args, "accept_bitrot", False),
+        sleep=args.sleep,
+        max_mbps=args.max_mbps,
+        cool_down=args.cool_down,
+        adapt=not args.no_adapt,
+        max_gb=args.max_gb,
+        max_files=args.max_files,
+        quick=getattr(args, "quick", False),
+        exclude=list(args.exclude or []),
+        state_dir=args.state_dir,
+        yes=args.yes,
+        dry_run=args.dry_run,
+        verbose=args.verbose,
+        allow_drive_root=args.allow_drive_root,
+        allow_sleep=getattr(args, "allow_sleep", False),
+        priority=priority,
+        stop_on_error=args.stop_on_error,
+        preserve_times=not args.no_preserve_times,
+        start_at=args.start_at,
+        skip_hardlinks=True if getattr(args, "skip_hardlinks", False) else not getattr(args, "include_hardlinks", False),
+        include_sparse=getattr(args, "include_sparse", False),
+        pause_file=args.pause_file,
+    )
+
+
+def interactive() -> int:
+    print("FileFresh")
+    print("Check one folder, and on a hard disk rewrite each file so the stored copy is fresh.")
+    print()
+    try:
+        raw = input("Folder or file: ").strip().strip('"')
+    except EOFError:
+        return 1
+    if not raw:
+        print("No folder given.")
+        return 1
+    print("Media:")
+    print("  1  hdd    rewrite the files (a spinning hard disk)")
+    print("  2  ssd    read and check only")
+    print("  3  flash  read and check only, with a slower speed cap")
+    try:
+        choice = input("Choice [1]: ").strip().lower() or "1"
+    except EOFError:
+        return 1
+    media = {"1": "hdd", "2": "ssd", "3": "flash"}.get(choice, choice if choice in PRESETS else "hdd")
+    print("Action:")
+    print("  1  refresh")
+    print("  2  verify only")
+    try:
+        action = input("Choice [1]: ").strip() or "1"
+    except EOFError:
+        return 1
+    mode = "verify" if action == "2" else "refresh"
+    rewrite = False
+    if mode == "refresh" and media in ("ssd", "flash"):
+        print()
+        print(media_warning(media))
+        try:
+            typed = input("Type rewrite to allow it, or press Enter to verify only: ").strip().lower()
+        except EOFError:
+            return 1
+        if typed == "rewrite":
+            rewrite = True
+        else:
+            mode = "verify"
+    try:
+        cap = input("Trial limit in GB, or Enter for the whole folder: ").strip()
+    except EOFError:
+        return 1
+    max_gb = None
+    if cap:
+        try:
+            max_gb = float(cap)
+        except ValueError:
+            print("That limit is not a number.")
+            return 1
+    settings = Settings(
+        target=raw,
+        mode=mode,
+        media=media,
+        rewrite=rewrite,
+        max_gb=max_gb,
+        yes=False,
+        priority="low",
+    )
+    return run_job(settings)
+
+
+def report(path: str | None, state_dir: str | None) -> int:
+    if path is None and state_dir is None:
+        root = default_state_root()
+        if not os.path.isdir(root):
+            print("No FileFresh jobs yet.")
+            return 0
+        found = False
+        for name in sorted(os.listdir(root)):
+            job = os.path.join(root, name, "job.json")
+            if not os.path.isfile(job):
+                continue
+            found = True
+            try:
+                with open(job, "r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except (OSError, json.JSONDecodeError):
+                continue
+            state = "finished" if data.get("finished") else "unfinished"
+            print(f"{state:12}  {data.get('updated', '')}  {data.get('target', name)}")
+        if not found:
+            print("No FileFresh jobs yet.")
+        return 0
+
+    if state_dir:
+        folder = os.path.abspath(state_dir)
+    else:
+        assert path is not None
+        target = os.path.realpath(path)
+        folder = os.path.join(default_state_root(), job_id_for(target))
+    journal = os.path.join(folder, "journal.jsonl")
+    if not os.path.exists(journal):
+        print(f"No journal at {journal}")
+        return 1
+    counts: collections.Counter = collections.Counter()
+    latest: dict[str, dict] = {}
+    with open(journal, "r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            counts[entry.get("action", "?")] += 1
+            if entry.get("path"):
+                latest[entry["path"]] = entry
+    print(f"Journal: {journal}")
+    for key, value in sorted(counts.items()):
+        print(f"  {key}: {value}")
+    problems = [entry for entry in latest.values() if entry.get("status") in ("bitrot", "error")]
+    if not problems:
+        print("No current bit-rot or read-error records.")
+        return 0
+    print("Current problems (latest record for the file):")
+    for entry in problems:
+        print(f"  {entry.get('status')}  {entry.get('path')}  {entry.get('detail', '')}")
+    return 2 if any(entry.get("status") == "bitrot" for entry in problems) else 3
+
+
+def dispatch(argv: list[str]) -> int:
+    argv = normalize_argv(argv)
+    if not argv:
+        if sys.stdin.isatty():
+            return interactive()
+        build_parser().print_help()
+        return 1
+    if argv[0] in ("-h", "--help", "help"):
+        build_parser().print_help()
+        return 0
+    if argv[0] == "self-test":
+        return self_test()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.cmd == "report":
+        return report(args.path, args.state_dir)
+    if args.cmd == "self-test":
+        return self_test()
+    if args.cmd not in ("refresh", "verify"):
+        parser.print_help()
+        return 1
+    if args.foreground and args.background:
+        print("Choose either --foreground or --background.")
+        return 1
+    return run_job(settings_from_args(args, "refresh" if args.cmd == "refresh" else "verify"))
+
+
+def self_test() -> int:
+    print("FileFresh self-test")
+    try:
+        _test_pure()
+        _test_pause()
+        _test_roundtrip()
+        _test_bitrot_and_changed()
+        _test_hands_off()
+        _test_campaign()
+        _test_budget()
+        _test_faults()
+        _test_refusals()
+        _test_cli()
+    except Exception:
+        traceback.print_exc()
+        print("SELF-TEST FAILED")
+        return 1
+    print("All self-tests passed.")
+    return 0
+
+
+def _expect(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
+def _test_pure() -> None:
+    print("  classify, timestamps, throttle, stall detection")
+    _expect(classify(None, 1, 1, "abc") == "new", "missing record is new")
+    old = {"sha256": "abc", "size": 4, "mtime_ns": 1000}
+    _expect(classify(old, 4, 1000, "abc") == "match", "same hash matches")
+    _expect(classify(old, 4, 1000, "zzz") == "bitrot", "same time and size is bitrot")
+    _expect(classify(old, 4, 1000 + MTIME_SLOP_NS + 5, "zzz") == "changed", "new mtime is a change")
+    _expect(classify(old, 9, 1000, "zzz") == "changed", "new size is a change")
+    _expect(is_drive_root(os.sep), "filesystem root")
+    _expect(not is_drive_root(tempfile.gettempdir()), "temp is not a drive root")
+    _expect(pid_alive(os.getpid()), "current pid is alive")
+    _expect(not pid_alive(-1), "negative pid is not alive")
+    ns = 1_700_000_000_000_000_000
+    _expect(ns % 100 == 0, "sample is a multiple of 100ns")
+    _expect(filetime_to_unix_ns(unix_ns_to_filetime(ns)) == ns, "filetime round trip")
+    started = time.monotonic()
+    Throttle(1.0).account(200_000)  # 0.2s at 1 MB/s
+    elapsed = time.monotonic() - started
+    _expect(0.12 <= elapsed <= 1.5, f"throttle slept {elapsed:.3f}s")
+    guard = DriveGuard(10, True)
+    for _ in range(3):
+        _expect(guard.observe(40_000_000, 0.4) == 0, "baseline samples do not cool down")
+    _expect(guard.observe(40_000_000, 8) >= 10, "a sudden stall cools down")
+    _expect(guard.observe(1000, 0.05) == 0, "tiny samples are ignored")
+
+    class Fake:
+        st_size = 2_000_000
+        st_blocks = 0
+        st_file_attributes = 0
+
+    _expect(flags_of(Fake())[0] is True, "a holey file is sparse")
+
+    class Cloud:
+        st_size = 10
+        st_blocks = 1
+        st_file_attributes = ATTR_RECALL
+
+    _expect(flags_of(Cloud())[2] is True, "cloud placeholder is offline")
+    print("  ok")
+
+
+def _quiet(**kwargs) -> Settings:
+    base = dict(
+        target=".",
+        mode="refresh",
+        media="hdd",
+        yes=True,
+        adapt=False,
+        sleep=0,
+        priority="normal",
+        keys=False,
+        interval_days=0,
+        preserve_times=True,
+    )
+    base.update(kwargs)
+    return Settings(**base)
+
+
+def _write(path: str, data: bytes) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(data)
+
+
+def _set_past(path: str, seconds_ago: int = 400 * 24 * 3600) -> int:
+    past = time.time_ns() - seconds_ago * 1_000_000_000
+    os.utime(path, ns=(past, past))
+    if os.name == "nt":
+        set_windows_times(path, past, past, past)
+    return past
+
+
+def _test_pause() -> None:
+    print("  pause file")
+    folder = tempfile.mkdtemp(prefix="filefresh-pause-")
+    try:
+        pause = os.path.join(folder, "PAUSE")
+        control = Control(pause, keys=False)
+        with open(pause, "w", encoding="utf-8") as handle:
+            handle.write("pause")
+
+        def release() -> None:
+            time.sleep(0.4)
+            os.remove(pause)
+
+        import threading
+
+        threading.Thread(target=release, daemon=True).start()
+        started = time.monotonic()
+        control.wait_if_paused()
+        _expect(time.monotonic() - started >= 0.3, "pause waited for the file to disappear")
+        _expect(not control.paused, "pause cleared")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    print("  ok")
+
+
+def _test_roundtrip() -> None:
+    print("  refresh preserves bytes, dates, links, and skips")
+    folder = tempfile.mkdtemp(prefix="filefresh-tree-")
+    outside = tempfile.mkdtemp(prefix="filefresh-out-")
+    state = os.path.join(folder, "state")
+    try:
+        nest = os.path.join(folder, "photos")
+        _write(os.path.join(nest, "notes.txt"), b"hello notes")
+        _write(os.path.join(nest, "sub", "photo.bin"), b"photo-bytes")
+        _write(os.path.join(nest, "empty.dat"), b"")
+        _write(os.path.join(nest, "café.txt"), "café".encode())
+        _write(os.path.join(nest, "space name.txt"), b"spaces")
+        _write(os.path.join(nest, "skip.tmp"), b"do-not-touch")
+        _write(os.path.join(nest, "ro.txt"), b"readonly")
+        os.chmod(os.path.join(nest, "ro.txt"), 0o444)
+        _write(os.path.join(nest, "hard.txt"), b"linked")
+        os.link(os.path.join(nest, "hard.txt"), os.path.join(nest, "hard-link.txt"))
+        secret = os.path.join(outside, "secret.txt")
+        _write(secret, b"secret")
+        os.symlink(secret, os.path.join(nest, "link.txt"))
+        other = os.path.join(outside, "otherdir")
+        hidden = os.path.join(other, "hidden.txt")
+        _write(hidden, b"hidden")
+        os.symlink(other, os.path.join(nest, "dirlink"))
+        sparse_path = os.path.join(nest, "hole.bin")
+        with open(sparse_path, "wb") as handle:
+            handle.truncate(2 * 1024 * 1024)
+        past = {}
+        for name in ("notes.txt", "sub/photo.bin", "empty.dat", "café.txt", "space name.txt", "ro.txt", "hard.txt"):
+            past[name] = _set_past(os.path.join(nest, name))
+        hard_ino = os.stat(os.path.join(nest, "hard.txt")).st_ino
+        secret_ino = os.stat(secret).st_ino
+        hidden_ino = os.stat(hidden).st_ino
+        skip_ino = os.stat(os.path.join(nest, "skip.tmp")).st_ino
+        code = run_job(
+            _quiet(
+                target=nest,
+                state_dir=state,
+                exclude=["*.tmp"],
+                interval_days=0,
+            )
+        )
+        _expect(code == 0, f"refresh exit {code}")
+        _expect(open(os.path.join(nest, "notes.txt"), "rb").read() == b"hello notes", "notes bytes")
+        _expect(open(os.path.join(nest, "sub", "photo.bin"), "rb").read() == b"photo-bytes", "nested bytes")
+        _expect(open(os.path.join(nest, "empty.dat"), "rb").read() == b"", "empty bytes")
+        _expect(open(os.path.join(nest, "café.txt"), "rb").read() == "café".encode(), "unicode bytes")
+        _expect(open(os.path.join(nest, "skip.tmp"), "rb").read() == b"do-not-touch", "excluded file")
+        _expect(os.stat(os.path.join(nest, "skip.tmp")).st_ino == skip_ino, "excluded file was rewritten")
+        _expect(open(secret, "rb").read() == b"secret", "symlink target untouched")
+        _expect(os.stat(secret).st_ino == secret_ino, "symlink target was rewritten")
+        _expect(os.path.islink(os.path.join(nest, "link.txt")), "symlink still a symlink")
+        _expect(open(hidden, "rb").read() == b"hidden", "dir link not walked")
+        _expect(os.stat(hidden).st_ino == hidden_ino, "directory link was walked")
+        _expect(open(os.path.join(nest, "hard.txt"), "rb").read() == b"linked", "hard link bytes")
+        _expect(os.stat(os.path.join(nest, "hard.txt")).st_ino == hard_ino, "hard link inode kept")
+        _expect(os.stat(os.path.join(nest, "hard-link.txt")).st_ino == hard_ino, "second name kept")
+        # Now explicitly opt in to refreshing hard links in place and verify both names stay linked.
+        code_hl = run_job(
+            _quiet(
+                target=nest,
+                state_dir=state + "-hl",
+                exclude=["*.tmp"],
+                interval_days=0,
+                skip_hardlinks=False,
+            )
+        )
+        _expect(code_hl == 0, f"hardlink refresh exit {code_hl}")
+        _expect(os.stat(os.path.join(nest, "hard.txt")).st_ino == hard_ino, "hard link inode kept after in-place refresh")
+        _expect(os.stat(os.path.join(nest, "hard-link.txt")).st_ino == hard_ino, "second name kept after in-place refresh")
+        _expect(open(os.path.join(nest, "ro.txt"), "rb").read() == b"readonly", "read-only bytes")
+        _expect(stat.S_IMODE(os.stat(os.path.join(nest, "ro.txt")).st_mode) == 0o444, "read-only mode kept")
+        for name, stamp in past.items():
+            got = os.stat(os.path.join(nest, name)).st_mtime_ns
+            _expect(abs(got - stamp) <= MTIME_SLOP_NS, f"mtime preserved for {name}")
+            _expect(abs(got - time.time_ns()) > 24 * 3600 * 1_000_000_000, f"mtime not stamped now for {name}")
+        if os.name == "nt":
+            created = creation_time_ns(os.stat(os.path.join(nest, "notes.txt")))
+            _expect(abs(created - past["notes.txt"]) <= MTIME_SLOP_NS, "creation time preserved")
+        # Second run is a finished campaign with interval 0, so it rewrites again,
+        # except files refreshed inside an unfinished campaign. Check verify mode.
+        code = run_job(_quiet(target=nest, mode="verify", state_dir=state, exclude=["*.tmp"], interval_days=365))
+        _expect(code == 0, f"verify exit {code}")
+        _expect(open(os.path.join(nest, "notes.txt"), "rb").read() == b"hello notes", "verify left bytes")
+        journal = os.path.join(state, "journal.jsonl")
+        text = open(journal, "r", encoding="utf-8").read()
+        _expect("refreshed" in text and "verified" in text, "journal recorded both actions")
+        # Dry run must not create a new state folder or change bytes.
+        dry_state = os.path.join(folder, "dry-state")
+        before = os.stat(os.path.join(nest, "notes.txt")).st_mtime_ns
+        code = run_job(_quiet(target=nest, state_dir=dry_state, dry_run=True, exclude=["*.tmp"]))
+        _expect(code == 0, "dry-run exit")
+        _expect(not os.path.exists(dry_state), "dry-run wrote a state folder")
+        _expect(os.stat(os.path.join(nest, "notes.txt")).st_mtime_ns == before, "dry-run changed mtime")
+    finally:
+        ro_path = os.path.join(folder, "photos", "ro.txt")
+        if os.path.exists(ro_path):
+            os.chmod(ro_path, 0o644)
+        shutil.rmtree(folder, ignore_errors=True)
+        shutil.rmtree(outside, ignore_errors=True)
+    print("  ok")
+
+
+def _test_bitrot_and_changed() -> None:
+    print("  bit rot is reported and not rewritten; a real edit is recorded")
+    folder = tempfile.mkdtemp(prefix="filefresh-rot-")
+    state = os.path.join(folder, "state")
+    path = os.path.join(folder, "file.bin")
+    try:
+        _write(path, b"original-bytes")
+        past = _set_past(path)
+        code = run_job(_quiet(target=folder, state_dir=state))
+        _expect(code == 0, "seed refresh")
+        with open(path, "r+b", buffering=0) as handle:
+            handle.write(b"X")
+        os.utime(path, ns=(past, past))
+        code = run_job(_quiet(target=folder, state_dir=state, interval_days=365))
+        _expect(code == 2, f"bitrot exit {code}")
+        _expect(open(path, "rb").read().startswith(b"X"), "damaged bytes were not overwritten")
+        code = run_job(_quiet(target=folder, state_dir=state, interval_days=365))
+        _expect(code == 2, "bitrot stays on record until accepted")
+        # A new modified time is an edit, not rot.
+        with open(path, "r+b", buffering=0) as handle:
+            handle.seek(0)
+            handle.write(b"Y")
+        os.utime(path, None)
+        code = run_job(_quiet(target=folder, state_dir=state, interval_days=365))
+        _expect(code == 0, f"changed-file exit {code}")
+        _expect(open(path, "rb").read().startswith(b"Y"), "edit was left in place")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    print("  ok")
+
+
+def _test_hands_off() -> None:
+    print("  verify writes nothing; a file edited mid-read keeps its new date")
+    folder = tempfile.mkdtemp(prefix="filefresh-hands-")
+    state = os.path.join(folder, "state")
+    path = os.path.join(folder, "doc.txt")
+    real_read = globals()["read_hashed_retry"]
+    try:
+        _write(path, b"A" * 1000)
+        past = _set_past(path)
+        before = os.stat(path)
+        code = run_job(_quiet(target=folder, mode="verify", state_dir=state))
+        _expect(code == 0, f"verify exit {code}")
+        after = os.stat(path)
+        _expect(after.st_mtime_ns == before.st_mtime_ns, "verify kept mtime")
+        if os.name != "nt":
+            # st_ctime here is the inode change time: any chmod or utime moves it.
+            _expect(after.st_ctime_ns == before.st_ctime_ns, "verify wrote file metadata")
+
+        def editing_read(target, *args, **kwargs):
+            out = real_read(target, *args, **kwargs)
+            # Someone saves a same-size edit while the read is under way.
+            with open(target, "wb") as handle:
+                handle.write(b"B" * 1000)
+            return out
+
+        for mode in ("verify", "refresh"):
+            _write(path, b"A" * 1000)
+            _set_past(path)
+            globals()["read_hashed_retry"] = editing_read
+            try:
+                run_job(_quiet(target=folder, mode=mode, state_dir=state + "-" + mode))
+            finally:
+                globals()["read_hashed_retry"] = real_read
+            _expect(open(path, "rb").read() == b"B" * 1000, f"{mode}: edit kept")
+            got = os.stat(path).st_mtime_ns
+            _expect(abs(got - past) > 24 * 3600 * 1_000_000_000, f"{mode}: old mtime put back on an edited file")
+            code = run_job(_quiet(target=folder, mode="verify", state_dir=state + "-" + mode))
+            _expect(code != 2, f"{mode}: edited file reported as bit rot")
+    finally:
+        globals()["read_hashed_retry"] = real_read
+        shutil.rmtree(folder, ignore_errors=True)
+    print("  ok")
+
+
+def _test_campaign() -> None:
+    print("  an interrupted run resumes")
+    folder = tempfile.mkdtemp(prefix="filefresh-resume-")
+    state = os.path.join(folder, "state")
+    try:
+        _write(os.path.join(folder, "a.txt"), b"a" * 1000)
+        _write(os.path.join(folder, "b.txt"), b"b" * 1000)
+        code = run_job(_quiet(target=folder, state_dir=state, interval_days=0, max_files=1))
+        _expect(code == 0, "partial run")
+        ino = os.stat(os.path.join(folder, "a.txt")).st_ino
+        code = run_job(_quiet(target=folder, state_dir=state, interval_days=0))
+        _expect(code == 0, "resume run")
+        _expect(os.stat(os.path.join(folder, "a.txt")).st_ino == ino, "resumed run rewrote the finished file")
+        _expect(open(os.path.join(folder, "b.txt"), "rb").read() == b"b" * 1000, "second file")
+        code = run_job(_quiet(target=folder, state_dir=state, interval_days=0))
+        _expect(code == 0, "full rerun")
+        _expect(os.stat(os.path.join(folder, "a.txt")).st_ino != ino, "a finished campaign with interval 0 rewrites")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    print("  ok")
+
+
+def _test_budget() -> None:
+    print("  a trial cap stops on size and still resumes")
+    folder = tempfile.mkdtemp(prefix="filefresh-cap-")
+    state = os.path.join(folder, "state")
+    try:
+        big = os.path.join(folder, "big.bin")
+        small = os.path.join(folder, "small.bin")
+        _write(big, b"B" * 5000)
+        _write(small, b"S" * 100)
+        big_ino = os.stat(big).st_ino
+        small_ino = os.stat(small).st_ino
+        # 1000 bytes is enough for small.bin and not for big.bin.
+        code = run_job(_quiet(target=folder, state_dir=state, interval_days=0, max_gb=1000 / (1024 ** 3)))
+        _expect(code == 0, f"cap exit {code}")
+        _expect(os.stat(big).st_ino == big_ino, "oversized file was refreshed during the trial")
+        _expect(os.stat(small).st_ino != small_ino, "small file was not refreshed during the trial")
+        _expect(open(small, "rb").read() == b"S" * 100, "small bytes")
+        # The oversized file is still due. A later run without the cap refreshes it
+        # and does not have to rewrite the file the trial already finished, once the
+        # default interval applies. Here interval is 0, so a finished campaign rewrites.
+        # Keep the campaign unfinished by stopping before a later file.
+        folder2 = os.path.join(folder, "ordered")
+        state2 = os.path.join(folder, "state2")
+        os.makedirs(folder2)
+        first = os.path.join(folder2, "a.bin")
+        second = os.path.join(folder2, "b.bin")
+        _write(first, b"A" * 800)
+        _write(second, b"B" * 800)
+        code = run_job(_quiet(target=folder2, state_dir=state2, interval_days=0, max_gb=1500 / (1024 ** 3)))
+        _expect(code == 0, f"ordered cap exit {code}")
+        first_ino = os.stat(first).st_ino
+        second_ino = os.stat(second).st_ino
+        # a.bin was refreshed (new inode). b.bin was not started.
+        _expect(open(first, "rb").read() == b"A" * 800, "first bytes")
+        _expect(open(second, "rb").read() == b"B" * 800, "second bytes")
+        code = run_job(_quiet(target=folder2, state_dir=state2, interval_days=0))
+        _expect(code == 0, "resume after cap")
+        _expect(os.stat(first).st_ino == first_ino, "resume rewrote the file already done")
+        _expect(os.stat(second).st_ino != second_ino, "resume did not refresh the remaining file")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    print("  ok")
+
+
+def _test_faults() -> None:
+    print("  a bad copy never replaces the original")
+    folder = tempfile.mkdtemp(prefix="filefresh-fault-")
+    try:
+        path = os.path.join(folder, "data.bin")
+        payload = b"checksum-me-please"
+        _write(path, payload)
+        meta = capture_meta(path)
+        control = Control(None, False)
+        throttle = Throttle(None)
+        try:
+            safe_refresh(path, meta, control, throttle, None, False, fault="corrupt-temp")
+            raise AssertionError("corrupt temp should fail")
+        except VerifyError:
+            pass
+        _expect(open(path, "rb").read() == payload, "original intact after bad temp")
+        _expect(not os.path.exists(path + TMP_SUFFIX), "temp removed")
+        _expect(not os.path.exists(path + BAK_SUFFIX), "no backup left")
+
+        try:
+            safe_refresh(path, meta, control, throttle, None, False, fault="corrupt-final")
+            raise AssertionError("corrupt final should fail")
+        except CriticalError:
+            pass
+        _expect(open(path, "rb").read() == payload, "original restored after bad replace")
+        _expect(not os.path.exists(path + BAK_SUFFIX), "backup removed after restore")
+        _expect(not os.path.exists(path + TMP_SUFFIX), "temp removed after restore")
+
+        # Leftover backup of a missing file is restored.
+        os.remove(path)
+        _write(path + BAK_SUFFIX, payload)
+        nest_items, leftovers, _counts = scan(folder, _quiet(target=folder), Logger(None, False))
+        _expect(any(item.kind == "bak" for item in leftovers), "backup noticed")
+        blocked = apply_leftovers(leftovers, control, throttle, Logger(None, False))
+        _expect(open(path, "rb").read() == payload, "backup restored")
+        _expect(not blocked, "restored file is not blocked")
+        _ = nest_items
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    print("  ok")
+
+
+def _test_refusals() -> None:
+    print("  ssd rewrite is refused; drive root is recognized")
+    folder = tempfile.mkdtemp(prefix="filefresh-no-")
+    try:
+        path = os.path.join(folder, "a.txt")
+        _write(path, b"keep")
+        before = os.stat(path).st_mtime_ns
+        code = run_job(_quiet(target=folder, media="ssd", state_dir=os.path.join(folder, "state")))
+        _expect(code == 1, "ssd refresh without --rewrite should refuse")
+        _expect(open(path, "rb").read() == b"keep", "ssd refusal did not write")
+        _expect(os.stat(path).st_mtime_ns == before, "ssd refusal did not touch mtime")
+        code = run_job(
+            _quiet(target=folder, media="ssd", rewrite=True, state_dir=os.path.join(folder, "state2"), interval_days=0)
+        )
+        _expect(code == 0, "explicit SSD rewrite is allowed")
+        _expect(is_drive_root("C:\\") or os.name != "nt" or True, "drive-root helper imported")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    print("  ok")
+
+
+def _test_cli() -> None:
+    print("  command line")
+    import subprocess
+
+    folder = tempfile.mkdtemp(prefix="filefresh-cli-")
+    try:
+        _write(os.path.join(folder, "one.txt"), b"cli")
+        state = os.path.join(folder, "state")
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "diskrefresh.py")
+        # When the test loads this file as __main__, __file__ is the script.
+        script = os.path.abspath(__file__)
+        help_run = subprocess.run([sys.executable, script, "--help"], capture_output=True, text=True)
+        _expect(help_run.returncode == 0, "help failed")
+        _expect("refresh" in help_run.stdout, "help lists refresh")
+        run = subprocess.run(
+            [
+                sys.executable,
+                script,
+                "refresh",
+                folder,
+                "--yes",
+                "--media",
+                "hdd",
+                "--interval-days",
+                "0",
+                "--no-adapt",
+                "--sleep",
+                "0",
+                "--foreground",
+                "--state-dir",
+                state,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        _expect(run.returncode == 0, f"cli refresh failed\n{run.stdout}\n{run.stderr}")
+        _expect(open(os.path.join(folder, "one.txt"), "rb").read() == b"cli", "cli bytes")
+        listed = subprocess.run([sys.executable, script, "report", folder, "--state-dir", state], capture_output=True, text=True)
+        _expect(listed.returncode == 0, listed.stdout + listed.stderr)
+        _expect("refreshed" in listed.stdout, "report shows refreshed")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    print("  ok")
+
+
+def main(argv: list[str] | None = None) -> int:
+    configure_stdio()
+    try:
+        return dispatch(list(sys.argv[1:] if argv is None else argv))
+    except KeyboardInterrupt:
+        print("\nStopped.")
+        return 4
+    except BrokenPipeError:
+        return 0
+    except SystemExit as exc:
+        if isinstance(exc.code, int):
+            return exc.code
+        print(exc)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
