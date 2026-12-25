@@ -32,6 +32,10 @@ personal-toolkit/
 │   ├── media_tag_indexer.py        # ID3 metadata, POPM star-rating & Mood JSON backup indexer
 │   └── tests/
 │       └── test_audio_tagger_with_dedupe.py # Automated unit tests for audio_tagger_with_dedupe.py
+├── privacy-and-cleanup/
+│   ├── discord_history_cleaner.py  # Targeted, resumable Discord channel/DM message history cleaner
+│   └── tests/
+│       └── test_discord_history_cleaner.py  # Automated unit tests for discord_history_cleaner.py
 ├── web-and-media-archival/
 │   ├── combine_html.py             # Offline HTML & asset bundler / page stitcher
 │   ├── file_sampler.py             # Media harvester & stratified random file sampler
@@ -64,6 +68,7 @@ personal-toolkit/
 | [`audio_tagger_with_dedupe.py`](music-library-toolkit/audio_tagger_with_dedupe.py) | `v1.0` | *New — unit-tested* | Supersedes [`audio_tagger.py` & `audio_tagger_fuzzy.py` v1.0](https://github.com/KnPk11/personal-toolkit/tree/ea4ac71/music-library-toolkit) (`ea4ac71`) |
 | [`generate_playlists.py`](music-library-toolkit/generate_playlists.py) | `v1.0` | `v1.0` | Tested (smart `.m3u8` playlist generator from JSON tag manifest using meta-genre keyword groups & recipes) |
 | [`media_tag_indexer.py`](music-library-toolkit/media_tag_indexer.py) | `v1.0` | `v1.0` | Tested (exports MP3 ID3 tags, Windows `POPM` 1–5 star ratings, `TMOO`/`TXXX:Mood` & comments to JSON) |
+| [`discord_history_cleaner.py`](privacy-and-cleanup/discord_history_cleaner.py) | `v1.0` | `v1.0` | Live-tested & unit-tested (dry-run UTF-8 manifest, `--oldest-first`, `--after`/`--before`, cursor pagination, resumable log) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.2` | `v1.2` | Tested (inline body CSS `url()` inlining & empty-body skip) |
 | [`file_sampler.py`](web-and-media-archival/file_sampler.py) | `v2.0` | `v1.0` ([`f176a6a`](https://github.com/KnPk11/personal-toolkit/commit/f176a6a)) | Unit-tested (`harvest` `--all` & `sample` modes, OS/icon noise filters, hash-aware collision dedupe & `--dry-run`) |
 | [`Save-MediaArchive.ps1`](web-and-media-archival/yt-dlp/Save-MediaArchive.ps1) | `v1.0` | *New — to be tested* | Supersedes [`Save-YouTubeChannels.ps1`, `Save-SoundCloudChannels.ps1` & `Save-UrlBatch.ps1` v2.0](https://github.com/KnPk11/personal-toolkit/tree/33e6a96/web-and-media-archival/yt-dlp) (`33e6a96`) |
@@ -132,6 +137,18 @@ personal-toolkit/
   ```
 * **[`generate_playlists.py`](music-library-toolkit/generate_playlists.py)** *(v1.0 — tested)*: Lightweight smart `.m3u8` playlist generator designed for quickly assembling playlists on the fly (e.g. for guests or parties) from a JSON library tag dump—matching tracks across fuzzy meta-genre keyword groups (`Techno_All`, `House_All`, `Chillout_Lounge`, `Bass_Music`), star ratings, virtual playlist tags, and release years.
 * **[`media_tag_indexer.py`](music-library-toolkit/media_tag_indexer.py)** *(v1.0 — tested)*: Lightweight ID3 metadata backup and indexing tool (`mutagen`). Snapshots curated MP3 tags—including Windows Explorer `POPM` byte-to-star ratings, standard `TMOO` and Mp3tag `TXXX:Mood` frames, and `COMM` comments—into `full_library_backup.json` (protecting hours of manual tagging against rogue media-player overwrites without duplicating gigabytes of audio, while powering fast offline queries for [`generate_playlists.py`](music-library-toolkit/generate_playlists.py)).
+
+### Privacy & Account Cleanup (`privacy-and-cleanup/`)
+
+* **[`discord_history_cleaner.py`](privacy-and-cleanup/discord_history_cleaner.py)** *(v1.0 — live-tested & unit-tested via [`privacy-and-cleanup/tests/test_discord_history_cleaner.py`](privacy-and-cleanup/tests/test_discord_history_cleaner.py))*: Targeted, resumable Discord message history cleaner for a single channel or DM (`httpx`, reads `DISCORD_TOKEN` strictly from the environment):
+  * **Safe dry-run & confirmation**: Defaults to read-only dry-run (writing UTF-8 message previews to `.gitignore`d `candidates.json`), requires `--execute` plus typing the exact channel ID to delete, and logs every `deleted`, `missing`, and `skipped_system` (HTTP `403` code `50021` call/system message) ID to `deleted_log.jsonl` for resumability.
+  * **Ordering, date ranges & full pagination**: Supports `--oldest-first` / `--earliest-first`, `--after` / `--before` (`YYYY-MM-DD` local-time inclusive bounds or ISO-8601 timestamps), and `min_id`/`max_id` cursor pagination (`--limit` / `--all`) with `202`/`429` backoff to bypass Discord search's 9,975 offset cap.
+
+  ```powershell
+  $env:DISCORD_TOKEN = "your-token-here"
+  python privacy-and-cleanup/discord_history_cleaner.py --channel-id <CHANNEL_ID> --author-id <USER_ID> --limit 10
+  python privacy-and-cleanup/discord_history_cleaner.py --channel-id <CHANNEL_ID> --author-id <USER_ID> --oldest-first --after 2024-01-01 --before 2024-06-30 --all --execute
+  ```
 
 ### Web & Media Archival (`web-and-media-archival/`)
 

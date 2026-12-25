@@ -22,6 +22,7 @@ channels.json
 *.log
 
 # Python cache & test artifacts
+.venv/
 __pycache__/
 *.py[cod]
 *$py.class
@@ -31,6 +32,8 @@ __pycache__/
 
 # Backup manifests & local test data
 manifest.json
+candidates.json
+deleted_log.jsonl
 _REVIEW_OUT/
 .junk_quarantine/
 .diskrefresh/
