@@ -15,8 +15,11 @@ Run with either unittest or pytest:
     python3 -m unittest discover -s backup-and-drift/tests -v
 """
 
+import ctypes
 import importlib.util
 import io
+import os
+import stat
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -58,6 +61,15 @@ class CleanupCheckTests(unittest.TestCase):
         (self.arch / "shortcut.lnk").write_bytes(b"link")
 
     def tearDown(self):
+        for dirpath, dirnames, filenames in os.walk(self.root, topdown=False):
+            for name in filenames + dirnames:
+                p = os.path.join(dirpath, name)
+                try:
+                    os.chmod(p, stat.S_IWRITE)
+                    if os.name == "nt":
+                        ctypes.windll.kernel32.SetFileAttributesW(p, 0x80)
+                except OSError:
+                    pass
         self.tmp.cleanup()
 
     def test_dry_run_and_two_way_sha256(self):
@@ -89,6 +101,18 @@ class CleanupCheckTests(unittest.TestCase):
         self.assertIn("Ignored Junk:    2 (Would move -> /_TO_DELETE)", out)
 
     def test_active_triage_moves_duplicates_and_prunes_outputs(self):
+        # Also add a deeply nested empty directory tree and a ReadOnly/System parent tree
+        empty_nested = self.arch / "empty_tree" / "a" / "b" / "c"
+        empty_nested.mkdir(parents=True)
+        ro_parent = self.arch / "ro_parent"
+        ro_child = ro_parent / "ro_empty_child"
+        ro_child.mkdir(parents=True)
+        (ro_child / "desktop.ini").write_bytes(b"[.ShellClassInfo]")
+        for ro_dir in (ro_child, ro_parent):
+            os.chmod(ro_dir, stat.S_IREAD)
+            if os.name == "nt":
+                ctypes.windll.kernel32.SetFileAttributesW(str(ro_dir), 0x01 | 0x04)
+
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = cleanup_check.run_cleanup(
@@ -107,11 +131,15 @@ class CleanupCheckTests(unittest.TestCase):
         )
         self.assertTrue((self.arch / "_TO_DELETE" / "old_sub" / "dup.txt").is_file())
         self.assertTrue((self.arch / "_TO_DELETE" / "junk_only_dir" / "Thumbs.db").is_file())
+        self.assertTrue((self.arch / "_TO_DELETE" / "ro_parent" / "ro_empty_child" / "desktop.ini").is_file())
         self.assertTrue((self.arch / "_TO_DELETE" / "shortcut.lnk").is_file())
-        # Original folders (including junk-only subfolders) should be pruned; only _TO_REVIEW & _TO_DELETE remain
+        # Original folders (including nested empty and ReadOnly/System trees) must be pruned completely
         self.assertFalse((self.arch / "old_sub").exists())
         self.assertFalse((self.arch / "junk_only_dir").exists())
+        self.assertFalse(ro_parent.exists())
+        self.assertFalse((self.arch / "empty_tree").exists())
         self.assertEqual({p.name for p in self.arch.iterdir()}, {"_TO_REVIEW", "_TO_DELETE"})
+        self.assertIn("Pruned Folders:", buf.getvalue())
 
         # Re-running dry-run must skip _TO_REVIEW and _TO_DELETE and find 0 remaining items
         buf2 = io.StringIO()

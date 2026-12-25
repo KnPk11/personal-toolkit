@@ -36,6 +36,7 @@ Usage:
 """
 
 import argparse
+import ctypes
 import hashlib
 import os
 import shutil
@@ -158,18 +159,55 @@ def scan_live_data(directory):
     return size_map, name_map
 
 
+def _clear_dir_attrs(dir_path):
+    """Clears ReadOnly/System/Hidden attributes so Windows allows removing empty folders."""
+    try:
+        os.chmod(dir_path, stat.S_IWRITE)
+    except OSError:
+        pass
+    if os.name == "nt":
+        try:
+            ctypes.windll.kernel32.SetFileAttributesW(dir_path, 0x80)  # FILE_ATTRIBUTE_NORMAL
+        except Exception:
+            pass
+
+
 def cleanup_empty_dirs(path):
-    """Removes empty subdirectories beneath path (never removing path itself)."""
+    """Recursively removes empty subdirectories beneath path (never removing path itself)."""
     if not os.path.isdir(path):
-        return
+        return 0
+
+    removed_count = 0
     for root, dirs, _ in os.walk(path, topdown=False):
         for name in dirs:
             dir_path = os.path.join(root, name)
+            if os.path.islink(dir_path) or (hasattr(os.path, "isjunction") and os.path.isjunction(dir_path)):
+                continue
             try:
-                if not os.listdir(dir_path):
+                if os.listdir(dir_path):
+                    continue
+            except OSError as err:
+                print(f"[WARN] Could not inspect folder '{os.path.relpath(dir_path, path)}': {err}")
+                continue
+
+            removed = False
+            last_err = None
+            for attempt in range(2):
+                try:
                     os.rmdir(dir_path)
-            except OSError:
-                pass
+                    removed = True
+                    removed_count += 1
+                    break
+                except OSError as err:
+                    last_err = err
+                    _clear_dir_attrs(dir_path)
+                    if attempt == 0:
+                        time.sleep(0.05)
+
+            if not removed and last_err is not None:
+                print(f"[WARN] Could not remove empty folder '{os.path.relpath(dir_path, path)}': {last_err}")
+
+    return removed_count
 
 
 def parse_args():
@@ -449,8 +487,9 @@ def run_cleanup(
             print("No extra or unexpected files found in Live.")
 
     # 3. Final polish (active mode only): remove empty folders left behind
+    pruned_dirs = 0
     if not dry_run:
-        cleanup_empty_dirs(deleted_dir)
+        pruned_dirs = cleanup_empty_dirs(deleted_dir)
 
     print("\n" + "=" * 54)
     print("CLEANUP SUMMARY" + (" (DRY RUN)" if dry_run else ""))
@@ -473,6 +512,8 @@ def run_cleanup(
     if two_way:
         print(f"Live-Only Files: {stats['live_only']} (In Live, not in Archive)")
     print(f"Ignored Junk:    {stats['ignored']} {dupe_dest}")
+    if not dry_run:
+        print(f"Pruned Folders:  {pruned_dirs} (Empty dirs removed)")
     if stats["errors"]:
         print(f"Read/Move Errors:{stats['errors']} (Left in place — do NOT delete blindly)")
     print("=" * 54)
