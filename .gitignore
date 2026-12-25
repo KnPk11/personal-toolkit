@@ -35,6 +35,8 @@ manifest.json
 candidates.json
 deleted_log.jsonl
 _REVIEW_OUT/
+_TO_REVIEW/
+_TO_DELETE/
 .junk_quarantine/
 .diskrefresh/
 *.diskrefresh.*
