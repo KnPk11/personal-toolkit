@@ -39,6 +39,11 @@ personal-toolkit/
 ├── web-and-media-archival/
 │   ├── combine_html.py             # Offline HTML & asset bundler / page stitcher
 │   ├── file_sampler.py             # Media harvester & stratified random file sampler
+│   ├── snap-frame/                 # SnapFrame: Per-Monitor DPI v2 click-through screenshot overlay
+│   │   ├── README.md               # Usage guide, shortcuts & build instructions for SnapFrame
+│   │   ├── app.manifest            # Per-Monitor DPI v2 & Windows 10/11 application manifest
+│   │   ├── build.ps1               # Zero-dependency .NET Framework 4.x csc.exe build & self-test script
+│   │   └── src/                    # C# WinForms source (overlay, control bar, settings, capture engine)
 │   ├── tests/
 │   │   └── test_file_sampler.py    # Automated unit tests for file_sampler.py
 │   └── yt-dlp/
@@ -71,6 +76,7 @@ personal-toolkit/
 | [`discord_history_cleaner.py`](privacy-and-cleanup/discord_history_cleaner.py) | `v1.0` | `v1.0` | Live-tested & unit-tested (dry-run UTF-8 manifest, `--oldest-first`, `--after`/`--before`, cursor pagination, resumable log) |
 | [`combine_html.py`](web-and-media-archival/combine_html.py) | `v1.2` | `v1.2` | Tested (inline body CSS `url()` inlining & empty-body skip) |
 | [`file_sampler.py`](web-and-media-archival/file_sampler.py) | `v2.0` | `v1.0` ([`f176a6a`](https://github.com/KnPk11/personal-toolkit/commit/f176a6a)) | Unit-tested (`harvest` `--all` & `sample` modes, OS/icon noise filters, hash-aware collision dedupe & `--dry-run`) |
+| [`snap-frame`](web-and-media-archival/snap-frame/README.md) | `v1.0` | `v1.0` | Live-tested on Windows 11 & self-tested (Per-Monitor DPI v2 click-through overlay, global hotkeys, `YYYY-MM-DD`/`YYYY.MM.DD` auto-numbering, Ghost Strip, Undo) |
 | [`Save-MediaArchive.ps1`](web-and-media-archival/yt-dlp/Save-MediaArchive.ps1) | `v1.0` | *New — to be tested* | Supersedes [`Save-YouTubeChannels.ps1`, `Save-SoundCloudChannels.ps1` & `Save-UrlBatch.ps1` v2.0](https://github.com/KnPk11/personal-toolkit/tree/33e6a96/web-and-media-archival/yt-dlp) (`33e6a96`) |
 | [`Quarantine-MacOSJunk.ps1`](windows-admin/Quarantine-MacOSJunk.ps1) | `v1.1` | `v1.0` ([`79f9d4c`](https://github.com/KnPk11/personal-toolkit/commit/79f9d4c)) | New — to be tested (single-pass scan, explicit root/system guardrail, `-LiteralPath` & `.junk_quarantine` exclusion) |
 | [`Rename-MediaFiles.ps1`](windows-admin/Rename-MediaFiles.ps1) | `v2.0` | *New — to be tested* | Supersedes [`Rename-MediaFiles.ps1` v1.1 & `Optimize-PhotoArchive.ps1` v1.0](https://github.com/KnPk11/personal-toolkit/tree/c7659ff/windows-admin) (`c7659ff`) |
@@ -161,6 +167,13 @@ personal-toolkit/
   ```bash
   python web-and-media-archival/file_sampler.py "E:\" "D:\ExtractedMedia" --all --dedupe --dry-run
   python web-and-media-archival/file_sampler.py "K:\Media" "D:\USB_Batch" --mode sample --count 25
+  ```
+* **[`snap-frame`](web-and-media-archival/snap-frame/README.md)** *(v1.0 — live-tested on Windows 11 & self-tested via `build.ps1 -Test` — see [`snap-frame/README.md`](web-and-media-archival/snap-frame/README.md))*: Zero-dependency C# WinForms screenshot overlay (compiled with Windows' built-in `.NET Framework 4.x csc.exe`) inspired by CropperCapture, tailored for selectively archiving Discord, Telegram, and WhatsApp chats:
+  * **Per-Monitor DPI v2 click-through frame**: Hollow resizable border with translucent tint lets you scroll chats directly underneath; hides tint/ghost layers and flushes DWM before capturing clean 1:1 physical pixels without stealing focus.
+  * **Smart naming & alignment helpers**: Persistent `YYYY-MM-DD` / `YYYY.MM.DD` toggle with auto-incrementing running numbers, Ghost Strip bottom-edge alignment overlay, Recycle Bin undo (`Shift+F9` / `Ctrl+Z`), size presets (`750×1050` default) with hold-to-repeat `-10` / `+10` height steppers, and a sticky accelerating `Arrows` pixel-nudge mode.
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\web-and-media-archival\snap-frame\build.ps1 -Test
   ```
 * **[`yt-dlp/Save-MediaArchive.ps1`](web-and-media-archival/yt-dlp/Save-MediaArchive.ps1)** *(v1.0 — new, to be tested; supersedes the last live-tested standalone `v2.0` wrappers at [`33e6a96`](https://github.com/KnPk11/personal-toolkit/tree/33e6a96/web-and-media-archival/yt-dlp))*: Unified PowerShell `yt-dlp` archiver driven by an external git-ignored `channels.json` (copy [`channels.example.json`](web-and-media-archival/yt-dlp/channels.example.json) to `channels.json`):
   * **Platform-agnostic profiles**: Groups subscriptions into **`video_sources`** (tiered `1440p` / `1080p` / `720p` video channels with `--break-on-existing`, anti-throttle jitter, portable `bin\deno.exe` `ejs:github` challenge solving, and per-source archive logs), **`audio_sources`** (DJ mixes, podcasts, and music feeds across SoundCloud, Mixcloud, Bandcamp, or YouTube—extracting audio with artwork/metadata/JSON sidecars while omitting `--break-on-existing` so pinned mixes don't hide newer uploads), and **`-Url`** (high-throughput one-off downloads).

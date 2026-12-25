@@ -38,3 +38,5 @@ _REVIEW_OUT/
 .junk_quarantine/
 .diskrefresh/
 *.diskrefresh.*
+Discord Captures/
+web-and-media-archival/snap-frame/*.png
