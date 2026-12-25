@@ -43,6 +43,7 @@ personal-toolkit/
 │   │   ├── README.md               # Usage guide, shortcuts & build instructions for SnapFrame
 │   │   ├── app.manifest            # Per-Monitor DPI v2 & Windows 10/11 application manifest
 │   │   ├── build.ps1               # Zero-dependency .NET Framework 4.x csc.exe build & self-test script
+│   │   ├── preview.jpg             # Preview screenshot of SnapFrame overlay and control bar
 │   │   └── src/                    # C# WinForms source (overlay, control bar, settings, capture engine)
 │   ├── tests/
 │   │   └── test_file_sampler.py    # Automated unit tests for file_sampler.py

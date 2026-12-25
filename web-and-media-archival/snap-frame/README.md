@@ -2,6 +2,8 @@
 
 A lightweight, zero-dependency Windows 11 **Per-Monitor DPI v2** click-through screenshot overlay inspired by CropperCapture—built for selectively archiving Discord, Telegram, and WhatsApp chats as `YYYY-MM-DD - 001.png` or `YYYY.MM.DD - 001.png`.
 
+![SnapFrame overlay preview](preview.jpg)
+
 ## Building & Self-Testing
 Requires only the built-in Windows .NET Framework 4.x compiler (`csc.exe`)—no external SDKs or packages needed.
 
