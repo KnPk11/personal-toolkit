@@ -36,8 +36,13 @@ param(
     [ValidateSet('Status', 'Secure', 'Standard')]
     [string]$Mode,
 
-    [string]$ConfigPath = (Join-Path $PSScriptRoot "trusted-ips.json")
+    [string]$ConfigPath
 )
+
+if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
+    $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+    $ConfigPath = Join-Path $scriptDir "trusted-ips.json"
+}
 
 $DefaultRuleName = "Secure LAN - SMB Access"
 

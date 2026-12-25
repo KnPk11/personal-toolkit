@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Unified config-driven yt-dlp media archiver for video channels, audio/DJ mixes, and ad-hoc URLs (v1.0).
+    Unified config-driven yt-dlp media archiver for video channels, audio/DJ mixes, and ad-hoc URLs (v1.1).
 
 .DESCRIPTION
     Consolidates tiered video channel archival (1440p/1080p/720p), platform-agnostic
@@ -101,24 +101,131 @@ $archivesDir    = Join-Path $logsDir "archives"
 $cookiesBrowser = Get-CfgValue $cfg.paths "cookies_browser" "Firefox"
 
 $ytDlpCandidate = Resolve-LocalPath (Get-CfgValue $cfg.paths "yt_dlp" "bin\yt-dlp.exe")
-$ytDlp          = if (Test-Path $ytDlpCandidate) { $ytDlpCandidate } else { "yt-dlp" }
 $ffmpegPath     = Resolve-LocalPath (Get-CfgValue $cfg.paths "ffmpeg" "bin\ffmpeg-master-latest-win64-gpl-shared\bin\ffmpeg.exe")
 $denoPath       = Resolve-LocalPath (Get-CfgValue $cfg.paths "deno" "bin\deno.exe")
 
-# Effective runtime defaults + CLI overrides
-$effAudioFmt  = if ($AudioFormat)  { $AudioFormat }  else { Get-CfgValue $cfg.defaults "audio_format" "mp3" }
-$effAudioQual = if ($AudioQuality) { $AudioQuality } else { [string](Get-CfgValue $cfg.defaults "audio_quality" "0") }
-$effDefaultRes = [int](Get-CfgValue $cfg.defaults "default_resolution" 1080)
-$effMaxSize   = Get-CfgValue $cfg.defaults "max_filesize" "4G"
-$effMaxCount  = if ($PSBoundParameters.ContainsKey("Max")) { $Max } else { [int](Get-CfgValue $cfg.defaults "max_downloads" 100) }
-$effAfter     = if ($PSBoundParameters.ContainsKey("After"))  { if ($After -in @("none", "clear", "")) { $null } else { $After } }  else { Get-CfgValue $cfg.defaults "date_after" $null }
-$effBefore    = if ($PSBoundParameters.ContainsKey("Before")) { if ($Before -in @("none", "clear", "")) { $null } else { $Before } } else { Get-CfgValue $cfg.defaults "date_before" $null }
+$ytDlpUrl     = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+$denoZipUrl   = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+$ffmpegZipUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip"
 
-# Shared browser cookie, ffmpeg, and Deno EJS flags
+# Effective runtime defaults + CLI overrides
+$effAudioFmt   = if ($AudioFormat)  { $AudioFormat }  else { Get-CfgValue $cfg.defaults "audio_format" "mp3" }
+$effAudioQual  = if ($AudioQuality) { $AudioQuality } else { [string](Get-CfgValue $cfg.defaults "audio_quality" "0") }
+$effDefaultRes = [int](Get-CfgValue $cfg.defaults "default_resolution" 1080)
+$effMaxSize    = Get-CfgValue $cfg.defaults "max_filesize" "4G"
+$effMaxCount   = if ($PSBoundParameters.ContainsKey("Max")) { $Max } else { [int](Get-CfgValue $cfg.defaults "max_downloads" 100) }
+$effAfter      = if ($PSBoundParameters.ContainsKey("After"))  { if ($After -in @("none", "clear", "")) { $null } else { $After } }  else { Get-CfgValue $cfg.defaults "date_after" $null }
+$effBefore     = if ($PSBoundParameters.ContainsKey("Before")) { if ($Before -in @("none", "clear", "")) { $null } else { $Before } } else { Get-CfgValue $cfg.defaults "date_before" $null }
+
+function Invoke-DownloadFile([string]$DownloadUrl, [string]$OutFile) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $parent = Split-Path -Parent $OutFile
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $tmpFile = "$OutFile.tmp"
+    $prevProgress = $ProgressPreference
+    try {
+        $ProgressPreference = "SilentlyContinue"
+        Invoke-WebRequest -Uri $DownloadUrl -OutFile $tmpFile -UseBasicParsing
+        Move-Item -LiteralPath $tmpFile -Destination $OutFile -Force
+    } finally {
+        $ProgressPreference = $prevProgress
+        if (Test-Path -LiteralPath $tmpFile) {
+            Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Install-PortableZipBinary([string]$Name, [string]$ZipUrl, [string]$TargetExePath, [switch]$CopyAllBinFiles) {
+    $tmpDir = Join-Path $env:TEMP ("save_media_bootstrap_" + [guid]::NewGuid().ToString("N"))
+    $zipPath = Join-Path $tmpDir "$Name.zip"
+    $extractDir = Join-Path $tmpDir "extracted"
+    try {
+        New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+        Write-Host "Downloading $Name from $ZipUrl..." -ForegroundColor Yellow
+        Invoke-DownloadFile -DownloadUrl $ZipUrl -OutFile $zipPath
+        Write-Host "Extracting $Name..." -ForegroundColor Yellow
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+
+        $exeName = Split-Path -Leaf $TargetExePath
+        $foundExe = Get-ChildItem -LiteralPath $extractDir -Recurse -File -Filter $exeName | Select-Object -First 1
+        if (-not $foundExe) {
+            throw "Could not find '$exeName' inside extracted archive from $ZipUrl."
+        }
+
+        $targetDir = Split-Path -Parent $TargetExePath
+        if ($targetDir -and -not (Test-Path -LiteralPath $targetDir)) {
+            New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+        }
+
+        if ($CopyAllBinFiles) {
+            Copy-Item -Path (Join-Path $foundExe.DirectoryName "*") -Destination $targetDir -Force
+        } else {
+            Copy-Item -LiteralPath $foundExe.FullName -Destination $TargetExePath -Force
+        }
+        Write-Host "Installed $Name to $TargetExePath" -ForegroundColor Green
+    } finally {
+        if (Test-Path -LiteralPath $tmpDir) {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Ensure-ToolBinaries([string]$YtDlpCandidatePath, [string]$FfmpegCandidatePath, [string]$DenoCandidatePath) {
+    $freshYtDlp = $false
+    $resolvedYtDlp = $YtDlpCandidatePath
+    $resolvedFfmpeg = $FfmpegCandidatePath
+    $resolvedDeno = $DenoCandidatePath
+
+    if (-not (Test-Path -LiteralPath $resolvedYtDlp -PathType Leaf)) {
+        $cmdYt = Get-Command yt-dlp -ErrorAction SilentlyContinue
+        if ($cmdYt) {
+            $resolvedYtDlp = "yt-dlp"
+        } elseif ($PSCmdlet.ShouldProcess($resolvedYtDlp, "Download yt-dlp.exe from $ytDlpUrl")) {
+            Write-Host "yt-dlp not found. Downloading yt-dlp.exe from $ytDlpUrl..." -ForegroundColor Yellow
+            Invoke-DownloadFile -DownloadUrl $ytDlpUrl -OutFile $resolvedYtDlp
+            Write-Host "Installed yt-dlp to $resolvedYtDlp" -ForegroundColor Green
+            $freshYtDlp = $true
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $resolvedFfmpeg -PathType Leaf)) {
+        $cmdFfmpeg = Get-Command ffmpeg -ErrorAction SilentlyContinue
+        if ($cmdFfmpeg) {
+            $resolvedFfmpeg = $cmdFfmpeg.Source
+        } elseif ($PSCmdlet.ShouldProcess($resolvedFfmpeg, "Download and extract ffmpeg from $ffmpegZipUrl")) {
+            try {
+                Install-PortableZipBinary -Name "ffmpeg" -ZipUrl $ffmpegZipUrl -TargetExePath $resolvedFfmpeg -CopyAllBinFiles
+            } catch {
+                Write-Warning "Failed to download ffmpeg automatically: $($_.Exception.Message)"
+            }
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $resolvedDeno -PathType Leaf)) {
+        $cmdDeno = Get-Command deno -ErrorAction SilentlyContinue
+        if ($cmdDeno) {
+            $resolvedDeno = $cmdDeno.Source
+        } elseif ($PSCmdlet.ShouldProcess($resolvedDeno, "Download and extract deno from $denoZipUrl")) {
+            try {
+                Install-PortableZipBinary -Name "deno" -ZipUrl $denoZipUrl -TargetExePath $resolvedDeno
+            } catch {
+                Write-Warning "Failed to download deno automatically: $($_.Exception.Message)"
+            }
+        }
+    }
+
+    return [PSCustomObject]@{
+        YtDlp                = $resolvedYtDlp
+        Ffmpeg               = $resolvedFfmpeg
+        Deno                 = $resolvedDeno
+        YtDlpFreshlyInstalled = $freshYtDlp
+    }
+}
+
+$ytDlp = $ytDlpCandidate
 $toolOpts = @()
-if ($cookiesBrowser -and $cookiesBrowser -ne "none") { $toolOpts += @("--cookies-from-browser", $cookiesBrowser) }
-if (Test-Path $ffmpegPath) { $toolOpts += @("--ffmpeg-location", $ffmpegPath) }
-if (Test-Path $denoPath)   { $toolOpts += @("--js-runtimes", "deno:$denoPath", "--remote-components", "ejs:github") }
 
 function Add-FilterArgs([string[]]$Opts, $DateAfter, $DateBefore, $ItemSlice, [int]$MaxCount, $MaxSize) {
     if ($DateAfter)         { $Opts += @("--dateafter", $DateAfter) }
@@ -150,20 +257,32 @@ function Invoke-YtDlpJob([string]$Label, [string[]]$Arguments) {
     }
 }
 
-# --- 2. Session Setup & Self-Update ---
+# --- 2. Session Setup, Bootstrap & Self-Update ---
 $today = Get-Date -Format "yyyy-MM-dd"
-if (-not $WhatIfPreference) {
-    foreach ($dir in @($downloadsDir, $logsDir, $archivesDir)) {
-        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+$transcriptStarted = $false
+
+try {
+    if (-not $WhatIfPreference) {
+        foreach ($dir in @($downloadsDir, $logsDir, $archivesDir)) {
+            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        }
+        Start-Transcript -Path (Join-Path $logsDir "console_log.txt") -Append | Out-Null
+        $transcriptStarted = $true
     }
-    Start-Transcript -Path (Join-Path $logsDir "console_log.txt") -Append | Out-Null
-    if (-not $NoUpdate) {
+
+    $tools = Ensure-ToolBinaries -YtDlpCandidatePath $ytDlpCandidate -FfmpegCandidatePath $ffmpegPath -DenoCandidatePath $denoPath
+    $ytDlp = $tools.YtDlp
+
+    # Shared browser cookie, ffmpeg, and Deno EJS flags
+    $toolOpts = @()
+    if ($cookiesBrowser -and $cookiesBrowser -ne "none") { $toolOpts += @("--cookies-from-browser", $cookiesBrowser) }
+    if (Test-Path -LiteralPath $tools.Ffmpeg -PathType Leaf) { $toolOpts += @("--ffmpeg-location", $tools.Ffmpeg) }
+    if (Test-Path -LiteralPath $tools.Deno -PathType Leaf)   { $toolOpts += @("--js-runtimes", "deno:$($tools.Deno)", "--remote-components", "ejs:github") }
+
+    if (-not $WhatIfPreference -and -not $NoUpdate -and -not $tools.YtDlpFreshlyInstalled) {
         Write-Host "Updating yt-dlp..."
         & $ytDlp -U
     }
-}
-
-try {
     # --- 3A. One-Off Ad-Hoc URL Mode ---
     if ($Url) {
         $urlDir = Join-Path $downloadsDir "urls"
@@ -236,8 +355,8 @@ try {
         }
     }
 } finally {
-    if (-not $WhatIfPreference) {
+    if ($transcriptStarted) {
         try { Stop-Transcript | Out-Null } catch {}
-        if (-not $NoPause) { pause }
     }
+    if (-not $WhatIfPreference -and -not $NoPause) { pause }
 }

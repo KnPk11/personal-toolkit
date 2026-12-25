@@ -40,3 +40,7 @@ _REVIEW_OUT/
 *.diskrefresh.*
 Discord Captures/
 web-and-media-archival/snap-frame/*.png
+web-and-media-archival/yt-dlp/bin/
+web-and-media-archival/yt-dlp/downloads/
+web-and-media-archival/yt-dlp/logs/
+web-and-media-archival/yt-dlp/download_logs/
