@@ -14,9 +14,10 @@ Modes & Flags:
           Archive/_TO_REVIEW/Unique_Survivors/.
         - Modified files (same filename in Live, different content) are moved to
           Archive/_TO_REVIEW/Updated_Versions/.
-        - Ignored junk and unreadable/error files stay untouched in their
-          original locations so anything outside _TO_REVIEW / _TO_DELETE
-          stands out clearly. Empty folders are pruned after triage.
+        - Ignored junk (Thumbs.db, .DS_Store, desktop.ini, .lnk) is also moved
+          into Archive/_TO_DELETE/ (unless --leave-duplicates is passed) so
+          everything outside _TO_REVIEW lands cleanly in _TO_DELETE; only
+          unreadable/error files stay in place. Empty folders are pruned.
     -f / --fast:
         - Opt-in fast scan: hashes only the first 1 MB + last 1 MB for files
           larger than 2 MB (instead of full-file verification). Default is Full
@@ -38,6 +39,7 @@ import argparse
 import hashlib
 import os
 import shutil
+import stat
 import sys
 import time
 from collections import defaultdict
@@ -123,7 +125,11 @@ def move_preserve_relpath(src_path, rel_path, target_root):
             counter += 1
         destination = candidate
 
-    shutil.move(src_path, destination)
+    try:
+        shutil.move(src_path, destination)
+    except PermissionError:
+        os.chmod(src_path, stat.S_IWRITE)
+        shutil.move(src_path, destination)
     return destination
 
 
@@ -299,11 +305,23 @@ def run_cleanup(
         ]
 
         for file in files:
-            if is_ignored(file):
-                stats["ignored"] += 1
+            if file in MANAGED_OUTPUT_DIRS:
                 continue
 
             archive_path = os.path.join(root, file)
+            rel_path = os.path.relpath(archive_path, deleted_dir)
+            if is_ignored(file):
+                if dry_run or leave_duplicates:
+                    stats["ignored"] += 1
+                else:
+                    try:
+                        move_preserve_relpath(archive_path, rel_path, delete_base)
+                        stats["ignored"] += 1
+                    except Exception as e:
+                        print(f"[ERROR] Could not move ignored file '{file}': {e}")
+                        stats["errors"] += 1
+                continue
+
             try:
                 archive_size = os.path.getsize(archive_path)
             except OSError as e:
@@ -454,7 +472,7 @@ def run_cleanup(
     print(f"Updated Files:   {stats['updated']} {upd_dest}")
     if two_way:
         print(f"Live-Only Files: {stats['live_only']} (In Live, not in Archive)")
-    print(f"Ignored Junk:    {stats['ignored']} (Left in place)")
+    print(f"Ignored Junk:    {stats['ignored']} {dupe_dest}")
     if stats["errors"]:
         print(f"Read/Move Errors:{stats['errors']} (Left in place — do NOT delete blindly)")
     print("=" * 54)

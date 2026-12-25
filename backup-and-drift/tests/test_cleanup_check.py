@@ -5,7 +5,7 @@ Covers:
   - Read-only --dry-run safety (neither _TO_REVIEW nor _TO_DELETE created, no files moved)
   - --two-way reverse diff reporting (including duplicate Live copies matching one Archive file)
   - Same-size modified files sorted into _TO_REVIEW/Updated_Versions vs _TO_REVIEW/Unique_Survivors
-  - Verified duplicates moved to _TO_DELETE, empty source folders pruned, ignored junk left in place
+  - Verified duplicates and ignored junk moved to _TO_DELETE, empty source folders pruned (only _TO_REVIEW & _TO_DELETE remain)
   - Re-run pruning of _TO_REVIEW, _TO_DELETE, and legacy _REVIEW_OUT
   - --leave-duplicates keeps verified duplicates in place without creating _TO_DELETE
   - Full scan (default) catches a 1-byte mid-file edit in a >2 MB file; --fast (head+tail) skips it
@@ -52,8 +52,9 @@ class CleanupCheckTests(unittest.TestCase):
         # 4. Live-only file
         (self.live / "brand_new_live.txt").write_bytes(b"only-in-live-xyz")
 
-        # 5. Ignored OS junk
-        (self.arch / "Thumbs.db").write_bytes(b"junk")
+        # 5. Ignored OS junk (including a junk-only subfolder)
+        (self.arch / "junk_only_dir").mkdir(parents=True)
+        (self.arch / "junk_only_dir" / "Thumbs.db").write_bytes(b"junk")
         (self.arch / "shortcut.lnk").write_bytes(b"link")
 
     def tearDown(self):
@@ -85,7 +86,7 @@ class CleanupCheckTests(unittest.TestCase):
         self.assertIn("New Files:       1 (Would move -> /_TO_REVIEW/Unique_Survivors)", out)
         self.assertIn("Updated Files:   1 (Would move -> /_TO_REVIEW/Updated_Versions)", out)
         self.assertIn("Live-Only Files: 2", out)
-        self.assertIn("Ignored Junk:    2", out)
+        self.assertIn("Ignored Junk:    2 (Would move -> /_TO_DELETE)", out)
 
     def test_active_triage_moves_duplicates_and_prunes_outputs(self):
         buf = io.StringIO()
@@ -105,10 +106,12 @@ class CleanupCheckTests(unittest.TestCase):
             (self.arch / "_TO_REVIEW" / "Updated_Versions" / "notes.txt").is_file()
         )
         self.assertTrue((self.arch / "_TO_DELETE" / "old_sub" / "dup.txt").is_file())
-        # Empty original subfolder should be pruned while ignored files remain visible in place
+        self.assertTrue((self.arch / "_TO_DELETE" / "junk_only_dir" / "Thumbs.db").is_file())
+        self.assertTrue((self.arch / "_TO_DELETE" / "shortcut.lnk").is_file())
+        # Original folders (including junk-only subfolders) should be pruned; only _TO_REVIEW & _TO_DELETE remain
         self.assertFalse((self.arch / "old_sub").exists())
-        self.assertTrue((self.arch / "Thumbs.db").is_file())
-        self.assertTrue((self.arch / "shortcut.lnk").is_file())
+        self.assertFalse((self.arch / "junk_only_dir").exists())
+        self.assertEqual({p.name for p in self.arch.iterdir()}, {"_TO_REVIEW", "_TO_DELETE"})
 
         # Re-running dry-run must skip _TO_REVIEW and _TO_DELETE and find 0 remaining items
         buf2 = io.StringIO()
@@ -123,6 +126,7 @@ class CleanupCheckTests(unittest.TestCase):
         self.assertIn("New Files:       0", out2)
         self.assertIn("Updated Files:   0", out2)
         self.assertIn("Duplicates:      0", out2)
+        self.assertIn("Ignored Junk:    0", out2)
 
     def test_leave_duplicates_option(self):
         buf = io.StringIO()
