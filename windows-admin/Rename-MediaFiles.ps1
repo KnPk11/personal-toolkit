@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Unified photo and media archive renamer, extension standardiser, and Thumbs.db cleaner (v2.0).
+    Unified photo and media archive renamer, extension standardiser, and Thumbs.db cleaner (v2.1).
 
 .DESCRIPTION
     Combines camera/screenshot filename normalisation (Rename-MediaFiles v1.1) and
@@ -30,8 +30,16 @@
 .PARAMETER LowercaseExtensions
     Also lowercase the file extension when running Camera or Capture modes.
 
+.PARAMETER DryRun
+    Preview all changes without renaming or deleting anything; prints relative old -> new paths,
+    a per-folder summary, and unmatched media files. -WhatIf behaves the same way.
+
 .PARAMETER NoPause
     Skip the interactive pause prompt when launched interactively.
+
+.EXAMPLE
+    .\Rename-MediaFiles.ps1 -Path "D:\Photos" -Mode All -Recurse -DryRun
+    Previews recursive renaming, Thumbs.db cleanup, per-folder counts, and unmatched media files.
 
 .EXAMPLE
     .\Rename-MediaFiles.ps1 -Path "D:\Photos\Import" -Mode Camera -LowercaseExtensions -WhatIf
@@ -58,6 +66,9 @@ param(
     [switch]$Recurse,
 
     [switch]$LowercaseExtensions,
+
+    [Alias("Preview")]
+    [switch]$DryRun,
 
     [switch]$NoPause
 )
@@ -112,12 +123,28 @@ if (-not $Mode) {
         if (-not $recAns) { $recAns = $defaultRec }
         if ($recAns -match '^[Yy]') { $Recurse = $true }
     }
+
+    if ((-not $PSBoundParameters.ContainsKey("DryRun")) -and (-not $PSBoundParameters.ContainsKey("WhatIf"))) {
+        $dryAns = (Read-Host "Dry-run preview only (change nothing)? [y/n, default Y]").Trim()
+        if (-not $dryAns -or $dryAns -match '^[Yy]') { $DryRun = $true }
+    }
 }
 
 $doThumbs     = $Mode -in @("Thumbs", "Hygiene", "All")
 $doCamera     = $Mode -in @("Camera", "All")
 $doCapture    = $Mode -in @("Capture", "All")
 $doExtensions = ($Mode -in @("Extensions", "Hygiene", "All")) -or [bool]$LowercaseExtensions
+$isDryRun     = [bool]$DryRun -or [bool]$WhatIfPreference
+
+if ($isDryRun) {
+    Write-Host "`n*** DRY-RUN: no files will be renamed or deleted ***" -ForegroundColor Magenta
+}
+
+function Get-RelPath([string]$Full) {
+    $r = $Full.Substring($resolvedPath.Length).TrimStart('\', '/')
+    if (-not $r) { return "." }
+    return $r
+}
 
 $gciParams = @{
     LiteralPath = $resolvedPath
@@ -128,13 +155,25 @@ if ($Recurse) { $gciParams["Recurse"] = $true }
 $deletedCount = 0
 $renamedCount = 0
 $skippedCount = 0
+$folderStats  = @{}
+$unmatched    = New-Object System.Collections.Generic.List[object]
+
+function Add-FolderStat([string]$RelDir, [string]$Field) {
+    if (-not $folderStats.ContainsKey($RelDir)) {
+        $folderStats[$RelDir] = [PSCustomObject]@{ Rename = 0; Unmatched = 0 }
+    }
+    $folderStats[$RelDir].$Field++
+}
 
 # --- 1. Thumbs.db Cleanup ---
 if ($doThumbs) {
     Write-Host "`n--- Cleaning Thumbs.db ---" -ForegroundColor Yellow
-    $thumbsFiles = Get-ChildItem @gciParams -Force -File | Where-Object { $_.Name -ieq "Thumbs.db" }
+    $thumbsFiles = @(Get-ChildItem @gciParams -Force -File | Where-Object { $_.Name -ieq "Thumbs.db" })
     foreach ($thumb in $thumbsFiles) {
-        if ($PSCmdlet.ShouldProcess($thumb.FullName, "Delete Thumbs.db")) {
+        if ($isDryRun) {
+            Write-Host "[DRY-RUN] Would delete: $(Get-RelPath $thumb.FullName)" -ForegroundColor DarkGray
+            $deletedCount++
+        } elseif ($PSCmdlet.ShouldProcess($thumb.FullName, "Delete Thumbs.db")) {
             try {
                 Remove-Item -LiteralPath $thumb.FullName -Force -ErrorAction Stop
                 Write-Host "Deleted: $($thumb.FullName)" -ForegroundColor DarkGray
@@ -149,23 +188,37 @@ if ($doThumbs) {
 # --- 2. Filename & Extension Standardisation ---
 if ($doCamera -or $doCapture -or $doExtensions) {
     Write-Host "`n--- Processing Files ($Mode) ---" -ForegroundColor Yellow
-    $files = Get-ChildItem @gciParams -File
+    $files = @(Get-ChildItem @gciParams -File)
+    $plannedTargets = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $mediaExt = @('.jpg', '.jpeg', '.png', '.heic', '.heif', '.gif', '.webp', '.dng', '.mp4', '.mov', '.mkv', '.avi', '.3gp', '.m4v')
 
     foreach ($file in $files) {
-        $newBase = $file.BaseName
-        $newExt  = if ($doExtensions) { $file.Extension.ToLowerInvariant() } else { $file.Extension }
+        $relDir         = Get-RelPath $file.DirectoryName
+        $newBase        = $file.BaseName
+        $newExt         = if ($doExtensions) { $file.Extension.ToLowerInvariant() } else { $file.Extension }
+        $patternMatched = $false
 
         if ($doCamera -and ($newBase -match '^(?:PXL_|IMG_|VID_)(\d{4})(\d{2})(\d{2})_(\d{6})(\d{3})?(.*)$')) {
-            $year     = $Matches[1]
-            $month    = $Matches[2]
-            $day      = $Matches[3]
-            $time     = $Matches[4]
-            $millis   = $Matches[5]
-            $suffix   = $Matches[6]
-            $timePart = if ($millis) { "$time-$millis" } else { $time }
-            $newBase  = "$year-$month-$day - $timePart$suffix"
+            $year           = $Matches[1]
+            $month          = $Matches[2]
+            $day            = $Matches[3]
+            $time           = $Matches[4]
+            $millis         = $Matches[5]
+            $suffix         = $Matches[6]
+            $timePart       = if ($millis) { "$time-$millis" } else { $time }
+            $newBase        = "$year-$month-$day - $timePart$suffix"
+            $patternMatched = $true
         } elseif ($doCapture -and ($newBase -match '^[A-Za-z0-9]+_(\d{4}-\d{2}-\d{2})_(\d{2}-\d{2}-\d{2}\.\d{3})_(\d+x\d+)$')) {
-            $newBase = "$($Matches[1]) $($Matches[2]) ($($Matches[3]))"
+            $newBase        = "$($Matches[1]) $($Matches[2]) ($($Matches[3]))"
+            $patternMatched = $true
+        }
+
+        if (($doCamera -or $doCapture) -and (-not $patternMatched) -and ($file.Extension.ToLowerInvariant() -in $mediaExt) -and ($file.BaseName -notmatch '^\d{4}-\d{2}-\d{2}')) {
+            $unmatched.Add([PSCustomObject]@{
+                RelFolder = $relDir
+                Name      = $file.Name
+            })
+            Add-FolderStat -RelDir $relDir -Field "Unmatched"
         }
 
         $newName = "$newBase$newExt"
@@ -175,17 +228,24 @@ if ($doCamera -or $doCapture -or $doExtensions) {
             $targetFull = Join-Path $file.DirectoryName $newName
             $isCaseOnlyRename = ($file.Name -ieq $newName)
 
-            if ((-not $isCaseOnlyRename) -and (Test-Path -LiteralPath $targetFull)) {
+            if ((-not $isCaseOnlyRename) -and ((Test-Path -LiteralPath $targetFull) -or $plannedTargets.Contains($targetFull))) {
                 Write-Warning "Skipped (target already exists): $($file.Name) -> $newName"
                 $skippedCount++
                 continue
             }
 
-            if ($PSCmdlet.ShouldProcess($file.FullName, "Rename to '$newName'")) {
+            [void]$plannedTargets.Add($targetFull)
+
+            if ($isDryRun) {
+                Write-Host "[DRY-RUN] $(Get-RelPath $file.FullName) -> $newName" -ForegroundColor Green
+                $renamedCount++
+                Add-FolderStat -RelDir $relDir -Field "Rename"
+            } elseif ($PSCmdlet.ShouldProcess($file.FullName, "Rename to '$newName'")) {
                 try {
                     Rename-Item -LiteralPath $file.FullName -NewName $newName -ErrorAction Stop
                     Write-Host "Renamed: $($file.Name) -> $newName" -ForegroundColor Green
                     $renamedCount++
+                    Add-FolderStat -RelDir $relDir -Field "Rename"
                 } catch {
                     Write-Warning "Could not rename $($file.Name): $($_.Exception.Message)"
                 }
@@ -194,7 +254,53 @@ if ($doCamera -or $doCapture -or $doExtensions) {
     }
 }
 
-Write-Host "`nDone! Renamed: $renamedCount | Thumbs.db deleted: $deletedCount | Skipped: $skippedCount" -ForegroundColor Cyan
-if ($isInteractive -and (-not $WhatIfPreference) -and (-not $NoPause)) {
+if ($isDryRun) {
+    Write-Host "`nWould rename: $renamedCount | Would delete Thumbs.db: $deletedCount | Skipped (collisions): $skippedCount" -ForegroundColor Cyan
+} else {
+    Write-Host "`nDone! Renamed: $renamedCount | Thumbs.db deleted: $deletedCount | Skipped: $skippedCount" -ForegroundColor Cyan
+}
+
+if ($folderStats.Count -gt 0) {
+    $maxFolderLen = 6
+    foreach ($k in $folderStats.Keys) {
+        if ($k.Length -gt $maxFolderLen) { $maxFolderLen = $k.Length }
+    }
+    $folderCol = $maxFolderLen + 2
+    Write-Host "`n--- Per-Folder Summary ---" -ForegroundColor Cyan
+    Write-Host ("{0}{1,6}  {2,9}" -f "Folder".PadRight($folderCol), "Rename", "Unmatched")
+    Write-Host ("-" * ($folderCol + 17))
+    foreach ($k in ($folderStats.Keys | Sort-Object)) {
+        $st = $folderStats[$k]
+        Write-Host ("{0}{1,6}  {2,9}" -f $k.PadRight($folderCol), $st.Rename, $st.Unmatched)
+    }
+}
+
+if ($unmatched.Count -gt 0) {
+    Write-Host "`nUnmatched media files (no Camera/Capture pattern, not already YYYY-MM-DD...): $($unmatched.Count)" -ForegroundColor Yellow
+    $grouped = @($unmatched | Group-Object -Property RelFolder | Sort-Object -Property Name)
+    $shown = 0
+    $maxListed = 200
+    foreach ($grp in $grouped) {
+        if ($shown -ge $maxListed) { break }
+        Write-Host "  $($grp.Name)\" -ForegroundColor DarkYellow
+        foreach ($item in $grp.Group) {
+            if ($shown -ge $maxListed) { break }
+            Write-Host "    $($item.Name)"
+            $shown++
+        }
+    }
+    if ($unmatched.Count -gt $maxListed) {
+        Write-Host "  ... and $($unmatched.Count - $maxListed) more" -ForegroundColor Yellow
+    }
+}
+
+if (-not $Recurse) {
+    $subDirs = @(Get-ChildItem -LiteralPath $resolvedPath -Directory -ErrorAction SilentlyContinue)
+    if ($subDirs.Count -gt 0) {
+        Write-Host "`nNote: $($subDirs.Count) subfolder(s) were not scanned. Add -Recurse to include them." -ForegroundColor Yellow
+    }
+}
+
+if ($isInteractive -and -not $NoPause) {
     pause
 }
