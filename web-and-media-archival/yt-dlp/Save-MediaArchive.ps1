@@ -1,6 +1,6 @@
-<#
+﻿<#
 .SYNOPSIS
-    Unified config-driven yt-dlp media archiver for video channels, audio/DJ mixes, and ad-hoc URLs (v1.1).
+    Unified config-driven yt-dlp media archiver for video channels, audio/DJ mixes, and ad-hoc URLs (v1.3).
 
 .DESCRIPTION
     Consolidates tiered video channel archival (1440p/1080p/720p), platform-agnostic
@@ -10,6 +10,13 @@
 
     Supports focused runtime CLI overrides (-Mode, -Url, -Resolution, -AudioOnly,
     -After, -Before, -Items, -Max, -NoUpdate) and native PowerShell -WhatIf previews.
+    Prints a per-source summary of downloaded, failed, and warning items at the end
+    of each session and appends failed items to logs\failed_downloads.log.
+    Opens an interactive mode menu when launched without arguments (e.g., double-clicked).
+
+.EXAMPLE
+    .\Save-MediaArchive.ps1
+    Launches the interactive mode menu when run without arguments.
 
 .EXAMPLE
     .\Save-MediaArchive.ps1 -WhatIf
@@ -76,11 +83,9 @@ if ($Config) {
     $resolvedConfig = (Resolve-Path $Config).Path
     $baseDir = Split-Path -Parent $resolvedConfig
     $cfg = Get-Content -Path $resolvedConfig -Raw -Encoding UTF8 | ConvertFrom-Json
-} elseif ($Url) {
+} else {
     $baseDir = (Get-Location).Path
     $cfg = [PSCustomObject]@{ paths = [PSCustomObject]@{}; defaults = [PSCustomObject]@{} }
-} else {
-    throw "No channels.json found. Copy channels.example.json to channels.json, pass -Config <path>, or pass -Url <url>."
 }
 
 function Get-CfgValue($Obj, [string]$Name, $Default) {
@@ -116,6 +121,87 @@ $effMaxSize    = Get-CfgValue $cfg.defaults "max_filesize" "4G"
 $effMaxCount   = if ($PSBoundParameters.ContainsKey("Max")) { $Max } else { [int](Get-CfgValue $cfg.defaults "max_downloads" 100) }
 $effAfter      = if ($PSBoundParameters.ContainsKey("After"))  { if ($After -in @("none", "clear", "")) { $null } else { $After } }  else { Get-CfgValue $cfg.defaults "date_after" $null }
 $effBefore     = if ($PSBoundParameters.ContainsKey("Before")) { if ($Before -in @("none", "clear", "")) { $null } else { $Before } } else { Get-CfgValue $cfg.defaults "date_before" $null }
+
+# --- 1B. Interactive Menu Fallback (when launched with no arguments) ---
+$isInteractive = ($PSBoundParameters.Count -eq 0)
+
+function Read-InteractiveUrls {
+    $rawUrls = Read-Host "Enter URL(s) (space- or comma-separated, blank to cancel)"
+    return @($rawUrls -split '[\s,]+' | ForEach-Object { $_.Trim().Trim('"').Trim("'") } | Where-Object { $_ })
+}
+
+if ($isInteractive) {
+    Write-Host "`n=== Save-MediaArchive (v1.3) ===" -ForegroundColor Cyan
+    if (-not $Config) {
+        Write-Host "(No channels.json found — options 1-3 require channels.json; options 4-5 work standalone)" -ForegroundColor DarkYellow
+    }
+    Write-Host "  1. All subscriptions (Video + Audio)"
+    Write-Host "  2. Video channels only"
+    Write-Host "  3. Audio / DJ mix feeds only (SoundCloud, Mixcloud, etc.)"
+    Write-Host "  4. One-off URL(s) - Video"
+    Write-Host "  5. One-off URL(s) - Audio only"
+    Write-Host "  Q. Quit"
+    $choice = (Read-Host "Select mode (1-5, Q to quit)").Trim()
+
+    switch ($choice) {
+        "1" { $Mode = "All" }
+        "2" { $Mode = "Video" }
+        "3" { $Mode = "Audio" }
+        "4" {
+            [string[]]$parsedUrls = @(Read-InteractiveUrls)
+            if ($parsedUrls.Count -eq 0) {
+                Write-Host "Cancelled."
+                return
+            }
+            $resAns = (Read-Host "Max resolution (2160/1440/1080/720/480/360, Enter for default ${effDefaultRes}p)").Trim()
+            if ($resAns) {
+                $resClean = $resAns -replace '[pP]$', ''
+                if ($resClean -in @("2160", "1440", "1080", "720", "480", "360")) {
+                    $Resolution = [int]$resClean
+                } else {
+                    Write-Warning "Invalid resolution '$resAns'. Using default ${effDefaultRes}p."
+                }
+            }
+            [string[]]$Url = $parsedUrls
+            $AudioOnly = $false
+        }
+        "5" {
+            [string[]]$parsedUrls = @(Read-InteractiveUrls)
+            if ($parsedUrls.Count -eq 0) {
+                Write-Host "Cancelled."
+                return
+            }
+            $fmtAns = (Read-Host "Audio format (mp3/m4a/opus/flac/wav, Enter for default $effAudioFmt)").Trim().ToLowerInvariant()
+            if ($fmtAns) {
+                if ($fmtAns -in @("mp3", "m4a", "opus", "flac", "wav")) {
+                    $effAudioFmt = $fmtAns
+                } else {
+                    Write-Warning "Invalid audio format '$fmtAns'. Using default $effAudioFmt."
+                }
+            }
+            [string[]]$Url = $parsedUrls
+            $AudioOnly = $true
+        }
+        { $_ -in @("Q", "q") } {
+            Write-Host "Cancelled."
+            return
+        }
+        default {
+            Write-Warning "Invalid selection. Aborting."
+            if (-not $NoPause) { pause }
+            return
+        }
+    }
+}
+
+if ((-not $Config) -and (-not $Url)) {
+    if ($isInteractive) {
+        Write-Warning "No channels.json found. Copy channels.example.json to channels.json, pass -Config <path>, or choose a one-off URL mode."
+        pause
+        return
+    }
+    throw "No channels.json found. Copy channels.example.json to channels.json, pass -Config <path>, or pass -Url <url>."
+}
 
 function Invoke-DownloadFile([string]$DownloadUrl, [string]$OutFile) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -250,11 +336,191 @@ function Resolve-SourceEntry([string]$Label, $Entry) {
     return @{ Url = $Entry.url; Archive = $arch }
 }
 
+$sessionResults = New-Object System.Collections.Generic.List[object]
+
+function Get-FailureCategory([string]$Message) {
+    if ($Message -match '(?i)members-only|Join this channel|subscriber|channel members|Premium') {
+        return "Members-only"
+    }
+    if ($Message -match '(?i)Private video') {
+        return "Private"
+    }
+    if ($Message -match '(?i)not available|unavailable|removed|copyright') {
+        return "Unavailable"
+    }
+    if ($Message -match '(?i)Sign in to confirm|age') {
+        return "Sign-in/age"
+    }
+    return "Other"
+}
+
 function Invoke-YtDlpJob([string]$Label, [string[]]$Arguments) {
     if ($PSCmdlet.ShouldProcess($Label, "$ytDlp $($Arguments -join ' ')")) {
         Write-Host "`n--- $Label ---" -ForegroundColor Cyan
-        & $ytDlp @Arguments
+
+        $guid    = [guid]::NewGuid().ToString("N")
+        $okFile  = Join-Path $env:TEMP "save_media_${guid}_ok.txt"
+        $errFile = Join-Path $env:TEMP "save_media_${guid}_err.txt"
+
+        $ytArgs = @("--print-to-file", "after_move:%(title)s", $okFile) + $Arguments
+
+        $downloadedCount = 0
+        $warningCount    = 0
+        $failures        = New-Object System.Collections.Generic.List[object]
+        $seenFailureMsgs = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::OrdinalIgnoreCase)
+        $code            = 0
+
+        try {
+            $prevEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = "Continue"
+                & $ytDlp @ytArgs 2> $errFile
+                $code = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($null -eq $code) { $code = 0 }
+
+            if (Test-Path -LiteralPath $okFile -PathType Leaf) {
+                $okLines = @(Get-Content -LiteralPath $okFile -Encoding UTF8 -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+                $downloadedCount = $okLines.Count
+            }
+
+            if (Test-Path -LiteralPath $errFile -PathType Leaf) {
+                $rawErrLines = @(Get-Content -LiteralPath $errFile -ErrorAction SilentlyContinue)
+                foreach ($line in $rawErrLines) {
+                    if ($line -match '(ERROR|WARNING):\s*(.+)$') {
+                        $kind = $matches[1].ToUpperInvariant()
+                        $msg  = $matches[2].Trim()
+                        if ($kind -eq "ERROR") {
+                            Write-Host "ERROR: $msg" -ForegroundColor Red
+                            if ($seenFailureMsgs.Add($msg)) {
+                                $vidId = ""
+                                if ($msg -match '\[[^\]]+\]\s*([\w-]{6,}):') {
+                                    $vidId = $matches[1]
+                                }
+                                $failures.Add([PSCustomObject]@{
+                                    Category = (Get-FailureCategory -Message $msg)
+                                    Id       = $vidId
+                                    Message  = $msg
+                                })
+                            }
+                        } else {
+                            $warningCount++
+                            Write-Host "WARNING: $msg" -ForegroundColor Yellow
+                        }
+                    }
+                }
+            }
+
+            # Exit code 101 is normal when --break-on-existing or --max-downloads stops a run.
+            if ($code -ne 0 -and $code -ne 101 -and $failures.Count -eq 0) {
+                $fallbackMsg = "yt-dlp exited with code $code"
+                Write-Host "ERROR: $fallbackMsg" -ForegroundColor Red
+                $failures.Add([PSCustomObject]@{
+                    Category = "Other"
+                    Id       = ""
+                    Message  = $fallbackMsg
+                })
+            }
+
+            $sessionResults.Add([PSCustomObject]@{
+                Source     = $Label
+                Downloaded = $downloadedCount
+                Failed     = $failures.Count
+                Warnings   = $warningCount
+                Failures   = @($failures.ToArray())
+                ExitCode   = $code
+            })
+        } finally {
+            foreach ($tmp in @($okFile, $errFile)) {
+                if (Test-Path -LiteralPath $tmp) {
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
     }
+}
+
+function Write-SessionSummary {
+    $totalDl   = 0
+    $totalFail = 0
+    $totalWarn = 0
+    $allFailures = New-Object System.Collections.Generic.List[object]
+
+    $maxSrcLen = 6
+    foreach ($r in $sessionResults) {
+        if ($r.Source.Length -gt $maxSrcLen) { $maxSrcLen = $r.Source.Length }
+    }
+    if ($maxSrcLen -gt 48) { $maxSrcLen = 48 }
+    $srcWidth = $maxSrcLen + 2
+
+    $sep = "=" * ($srcWidth + 32)
+    $dash = "-" * ($srcWidth + 32)
+
+    Write-Host ""
+    Write-Host ("=" * 20 + " SESSION SUMMARY " + "=" * 20) -ForegroundColor Cyan
+    Write-Host ("{0}{1,10}  {2,6}  {3,8}" -f "Source".PadRight($srcWidth), "Downloaded", "Failed", "Warnings")
+    Write-Host $dash
+
+    foreach ($r in $sessionResults) {
+        $totalDl   += $r.Downloaded
+        $totalFail += $r.Failed
+        $totalWarn += $r.Warnings
+
+        $srcDisplay = if ($r.Source.Length -gt $maxSrcLen) { $r.Source.Substring(0, $maxSrcLen - 3) + "..." } else { $r.Source }
+        Write-Host -NoNewline ($srcDisplay.PadRight($srcWidth))
+        Write-Host -NoNewline ("{0,10}" -f $r.Downloaded) -ForegroundColor $(if ($r.Downloaded -gt 0) { "Green" } else { "Gray" })
+        Write-Host -NoNewline ("  {0,6}" -f $r.Failed) -ForegroundColor $(if ($r.Failed -gt 0) { "Red" } else { "Gray" })
+        Write-Host ("  {0,8}" -f $r.Warnings) -ForegroundColor $(if ($r.Warnings -gt 0) { "Yellow" } else { "Gray" })
+
+        foreach ($f in $r.Failures) {
+            $allFailures.Add([PSCustomObject]@{
+                Source   = $r.Source
+                Category = $f.Category
+                Id       = $f.Id
+                Message  = $f.Message
+            })
+        }
+    }
+
+    Write-Host $dash
+    Write-Host -NoNewline ("TOTAL".PadRight($srcWidth))
+    Write-Host -NoNewline ("{0,10}" -f $totalDl) -ForegroundColor $(if ($totalDl -gt 0) { "Green" } else { "Gray" })
+    Write-Host -NoNewline ("  {0,6}" -f $totalFail) -ForegroundColor $(if ($totalFail -gt 0) { "Red" } else { "Gray" })
+    Write-Host ("  {0,8}" -f $totalWarn) -ForegroundColor $(if ($totalWarn -gt 0) { "Yellow" } else { "Gray" })
+
+    if ($allFailures.Count -eq 0) {
+        Write-Host "No failures." -ForegroundColor Green
+        Write-Host $sep -ForegroundColor Cyan
+        return
+    }
+
+    $catGroups = @($allFailures | Group-Object -Property Category | Sort-Object -Property Count -Descending)
+    $catSummary = ($catGroups | ForEach-Object { "$($_.Name): $($_.Count)" }) -join ", "
+    Write-Host "Failures by category: $catSummary" -ForegroundColor Yellow
+    Write-Host "FAILED ITEMS:" -ForegroundColor Red
+
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $logLines = New-Object System.Collections.Generic.List[string]
+    foreach ($f in $allFailures) {
+        $idPart = if ($f.Id) { " | $($f.Id)" } else { "" }
+        $shortMsg = if ($f.Message.Length -gt 150) { $f.Message.Substring(0, 147) + "..." } else { $f.Message }
+        Write-Host ("  [{0}] {1}{2} | {3}" -f $f.Category, $f.Source, $idPart, $shortMsg) -ForegroundColor Red
+        $logLines.Add(("{0} [{1}] {2}{3} | {4}" -f $timestamp, $f.Category, $f.Source, $idPart, $f.Message))
+    }
+
+    $failedLogPath = Join-Path $logsDir "failed_downloads.log"
+    try {
+        if (-not (Test-Path -LiteralPath $logsDir)) {
+            New-Item -ItemType Directory -Path $logsDir -Force | Out-Null
+        }
+        Add-Content -LiteralPath $failedLogPath -Value $logLines -Encoding UTF8
+        Write-Host "Appended $($logLines.Count) failure(s) to $failedLogPath" -ForegroundColor Yellow
+    } catch {
+        Write-Warning "Could not write failed_downloads.log: $($_.Exception.Message)"
+    }
+    Write-Host $sep -ForegroundColor Cyan
 }
 
 # --- 2. Session Setup, Bootstrap & Self-Update ---
@@ -355,6 +621,9 @@ try {
         }
     }
 } finally {
+    if (-not $WhatIfPreference -and $sessionResults.Count -gt 0) {
+        Write-SessionSummary
+    }
     if ($transcriptStarted) {
         try { Stop-Transcript | Out-Null } catch {}
     }
