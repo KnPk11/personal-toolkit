@@ -205,7 +205,7 @@ def is_drive_root(path: str) -> bool:
 
 
 def job_id_for(path: str) -> str:
-    key = os.path.normcase(os.path.realpath(path))
+    key = os.path.normcase(strip_win(os.path.realpath(path)))
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
 
@@ -283,7 +283,7 @@ def same_device(path_a: str, path_b: str) -> bool:
 
     a = dev(path_a)
     b = dev(path_b)
-    return a is not None and a == b
+    return bool(a) and a == b
 
 
 def flags_of(st) -> tuple[bool, bool, bool, int]:
@@ -321,7 +321,8 @@ def excluded_name(rel: str, patterns: list[str]) -> bool:
     rel_cf = rel.casefold()
     name_cf = name.casefold()
     for pattern in patterns:
-        pat = pattern.casefold()
+        pat = pattern.replace("\\", "/") if os.name == "nt" else pattern
+        pat = pat.casefold()
         if fnmatch.fnmatch(name_cf, pat) or fnmatch.fnmatch(rel_cf, pat):
             return True
     return False
@@ -1346,7 +1347,7 @@ def scan(root: str, settings: Settings, log: Logger) -> tuple[list[Planned], lis
         if not stat.S_ISREG(st.st_mode):
             counts["special"] += 1
             return
-        if st.st_dev != root_dev:
+        if root_dev and st.st_dev and st.st_dev != root_dev:
             counts["other-volume"] += 1
             return
         rel = rel_of(root, full) if os.path.isdir(root) else name
@@ -1408,12 +1409,15 @@ def scan(root: str, settings: Settings, log: Logger) -> tuple[list[Planned], lis
                 if name.casefold() in SYSTEM_DIRS:
                     counts["system"] += 1
                     continue
+                # Use io_lstat rather than DirEntry.stat(): on Windows, DirEntry.stat()
+                # comes from WIN32_FIND_DATA where st_dev is always 0, which would falsely
+                # classify every subdirectory as another volume.
                 try:
-                    st = entry.stat(follow_symlinks=False)
+                    st = io_lstat(full)
                 except OSError:
                     counts["unreadable"] += 1
                     continue
-                if st.st_dev != root_dev:
+                if root_dev and st.st_dev and st.st_dev != root_dev:
                     counts["other-volume"] += 1
                     log.line(f"skip other disk  {full}", console=False)
                     continue
@@ -1524,7 +1528,7 @@ def run_job(settings: Settings) -> int:
     if not os.path.exists(raw):
         print(f"No such file or folder: {settings.target}")
         return 1
-    root = os.path.realpath(raw)
+    root = strip_win(os.path.realpath(raw))
     if not os.path.isdir(root) and not os.path.isfile(root):
         print("That path is not a file or a folder.")
         return 1
@@ -2665,7 +2669,7 @@ def _test_pure() -> None:
     class Fake:
         st_size = 2_000_000
         st_blocks = 0
-        st_file_attributes = 0
+        st_file_attributes = ATTR_SPARSE if os.name == "nt" else 0
 
     _expect(flags_of(Fake())[0] is True, "a holey file is sparse")
 
@@ -2743,6 +2747,7 @@ def _test_roundtrip() -> None:
         nest = os.path.join(folder, "photos")
         _write(os.path.join(nest, "notes.txt"), b"hello notes")
         _write(os.path.join(nest, "sub", "photo.bin"), b"photo-bytes")
+        _write(os.path.join(nest, "sub", "deeper", "leaf.bin"), b"deep-leaf-bytes")
         _write(os.path.join(nest, "empty.dat"), b"")
         _write(os.path.join(nest, "café.txt"), "café".encode())
         _write(os.path.join(nest, "space name.txt"), b"spaces")
@@ -2753,17 +2758,44 @@ def _test_roundtrip() -> None:
         os.link(os.path.join(nest, "hard.txt"), os.path.join(nest, "hard-link.txt"))
         secret = os.path.join(outside, "secret.txt")
         _write(secret, b"secret")
-        os.symlink(secret, os.path.join(nest, "link.txt"))
+        have_file_symlink = False
+        try:
+            os.symlink(secret, os.path.join(nest, "link.txt"))
+            have_file_symlink = True
+        except OSError as exc:
+            if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+                raise
         other = os.path.join(outside, "otherdir")
         hidden = os.path.join(other, "hidden.txt")
         _write(hidden, b"hidden")
-        os.symlink(other, os.path.join(nest, "dirlink"))
+        have_dir_link = False
+        try:
+            os.symlink(other, os.path.join(nest, "dirlink"), target_is_directory=True)
+            have_dir_link = True
+        except OSError as exc:
+            if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+                raise
+            import _winapi
+
+            _winapi.CreateJunction(other, os.path.join(nest, "dirlink"))
+            have_dir_link = True
         sparse_path = os.path.join(nest, "hole.bin")
         with open(sparse_path, "wb") as handle:
             handle.truncate(2 * 1024 * 1024)
         past = {}
-        for name in ("notes.txt", "sub/photo.bin", "empty.dat", "café.txt", "space name.txt", "ro.txt", "hard.txt"):
+        for name in (
+            "notes.txt",
+            "sub/photo.bin",
+            "sub/deeper/leaf.bin",
+            "empty.dat",
+            "café.txt",
+            "space name.txt",
+            "ro.txt",
+            "hard.txt",
+        ):
             past[name] = _set_past(os.path.join(nest, name))
+        nested_ino = os.stat(os.path.join(nest, "sub", "photo.bin")).st_ino
+        deep_ino = os.stat(os.path.join(nest, "sub", "deeper", "leaf.bin")).st_ino
         hard_ino = os.stat(os.path.join(nest, "hard.txt")).st_ino
         secret_ino = os.stat(secret).st_ino
         hidden_ino = os.stat(hidden).st_ino
@@ -2779,15 +2811,29 @@ def _test_roundtrip() -> None:
         _expect(code == 0, f"refresh exit {code}")
         _expect(open(os.path.join(nest, "notes.txt"), "rb").read() == b"hello notes", "notes bytes")
         _expect(open(os.path.join(nest, "sub", "photo.bin"), "rb").read() == b"photo-bytes", "nested bytes")
+        _expect(open(os.path.join(nest, "sub", "deeper", "leaf.bin"), "rb").read() == b"deep-leaf-bytes", "deep nested bytes")
+        if nested_ino:
+            _expect(os.stat(os.path.join(nest, "sub", "photo.bin")).st_ino != nested_ino, "nested file was not rewritten")
+        if deep_ino:
+            _expect(os.stat(os.path.join(nest, "sub", "deeper", "leaf.bin")).st_ino != deep_ino, "deep nested file was not rewritten")
+        journal = os.path.join(state, "journal.jsonl")
+        refreshed_state = load_state(journal)
+        for rel_expected in ("notes.txt", "sub/photo.bin", "sub/deeper/leaf.bin"):
+            _expect(
+                rel_expected in refreshed_state and refreshed_state[rel_expected].get("action") == "refreshed",
+                f"expected {rel_expected} to be refreshed in journal",
+            )
         _expect(open(os.path.join(nest, "empty.dat"), "rb").read() == b"", "empty bytes")
         _expect(open(os.path.join(nest, "café.txt"), "rb").read() == "café".encode(), "unicode bytes")
         _expect(open(os.path.join(nest, "skip.tmp"), "rb").read() == b"do-not-touch", "excluded file")
         _expect(os.stat(os.path.join(nest, "skip.tmp")).st_ino == skip_ino, "excluded file was rewritten")
         _expect(open(secret, "rb").read() == b"secret", "symlink target untouched")
         _expect(os.stat(secret).st_ino == secret_ino, "symlink target was rewritten")
-        _expect(os.path.islink(os.path.join(nest, "link.txt")), "symlink still a symlink")
-        _expect(open(hidden, "rb").read() == b"hidden", "dir link not walked")
-        _expect(os.stat(hidden).st_ino == hidden_ino, "directory link was walked")
+        if have_file_symlink:
+            _expect(os.path.islink(os.path.join(nest, "link.txt")), "symlink still a symlink")
+        if have_dir_link:
+            _expect(open(hidden, "rb").read() == b"hidden", "dir link not walked")
+            _expect(os.stat(hidden).st_ino == hidden_ino, "directory link was walked")
         _expect(open(os.path.join(nest, "hard.txt"), "rb").read() == b"linked", "hard link bytes")
         _expect(os.stat(os.path.join(nest, "hard.txt")).st_ino == hard_ino, "hard link inode kept")
         _expect(os.stat(os.path.join(nest, "hard-link.txt")).st_ino == hard_ino, "second name kept")
@@ -2818,7 +2864,12 @@ def _test_roundtrip() -> None:
         code = run_job(_quiet(target=nest, mode="verify", state_dir=state, exclude=["*.tmp"], interval_days=365))
         _expect(code == 0, f"verify exit {code}")
         _expect(open(os.path.join(nest, "notes.txt"), "rb").read() == b"hello notes", "verify left bytes")
-        journal = os.path.join(state, "journal.jsonl")
+        verified_state = load_state(journal)
+        for rel_expected in ("notes.txt", "sub/photo.bin", "sub/deeper/leaf.bin"):
+            _expect(
+                rel_expected in verified_state and verified_state[rel_expected].get("action") == "verified",
+                f"expected {rel_expected} to be verified in journal",
+            )
         text = open(journal, "r", encoding="utf-8").read()
         _expect("refreshed" in text and "verified" in text, "journal recorded both actions")
         # Dry run must not create a new state folder or change bytes.
@@ -2829,6 +2880,14 @@ def _test_roundtrip() -> None:
         _expect(not os.path.exists(dry_state), "dry-run wrote a state folder")
         _expect(os.stat(os.path.join(nest, "notes.txt")).st_mtime_ns == before, "dry-run changed mtime")
     finally:
+        dirlink_path = os.path.join(folder, "photos", "dirlink")
+        try:
+            os.rmdir(dirlink_path)
+        except OSError:
+            try:
+                os.unlink(dirlink_path)
+            except OSError:
+                pass
         ro_path = os.path.join(folder, "photos", "ro.txt")
         if os.path.exists(ro_path):
             os.chmod(ro_path, 0o644)
