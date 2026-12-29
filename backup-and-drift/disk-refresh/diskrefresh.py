@@ -664,7 +664,7 @@ class Control:
 class Throttle:
     def __init__(self, max_mbps: float | None):
         if max_mbps and max_mbps > 0:
-            self.max_bps: float | None = max_mbps * 1_000_000
+            self.max_bps: float | None = max_mbps * 1024 * 1024
         else:
             self.max_bps = None
         self.next_time = time.monotonic()
@@ -1509,17 +1509,48 @@ def confirm(prompt: str, accept: set[str] | None = None) -> str:
     return ""
 
 
+def parse_speed_cap(text: str) -> float | None:
+    """Parse an interactive speed-cap input into Settings.max_mbps.
+
+    Returns None to keep the media preset's default, 0.0 for explicitly uncapped,
+    or a positive float in MB/s. Raises ValueError on invalid input.
+    """
+    cleaned = text.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned in ("0", "none", "off", "no", "u", "uncapped", "unlimited", "max"):
+        return 0.0
+    for suffix in ("mb/s", "mbs", "mbps", "mb"):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)].strip()
+            break
+    value = float(cleaned)
+    if value != value or value in (float("inf"), float("-inf")) or value < 0:
+        raise ValueError("invalid speed cap")
+    if value == 0:
+        return 0.0
+    return value
+
+
 def effective_speeds(settings: Settings) -> tuple[float, float | None, float]:
     preset = PRESETS[settings.media]
     sleep = preset["sleep"] if settings.sleep is None else settings.sleep
-    max_mbps = preset["max_mbps"] if settings.max_mbps is None else settings.max_mbps
+    raw_cap = preset["max_mbps"] if settings.max_mbps is None else settings.max_mbps
+    max_mbps = None if (raw_cap is None or raw_cap <= 0) else float(raw_cap)
     cool = preset["cool"] if settings.cool_down is None else settings.cool_down
-    return float(sleep or 0), (None if not max_mbps else float(max_mbps)), float(cool or 0)
+    return float(sleep or 0), max_mbps, float(cool or 0)
 
 
 def run_job(settings: Settings) -> int:
     if settings.media not in PRESETS:
         print(f"Unknown media {settings.media!r}. Use hdd, ssd, or flash.")
+        return 1
+    if settings.max_mbps is not None and (
+        settings.max_mbps != settings.max_mbps
+        or settings.max_mbps in (float("inf"), float("-inf"))
+        or settings.max_mbps < 0
+    ):
+        print("Speed cap (--max-mbps) must be a positive number in MB/s, or 0 for uncapped.")
         return 1
     raw = os.path.abspath(settings.target)
     if os.path.islink(raw):
@@ -1704,6 +1735,16 @@ def preflight_and_maybe_stop(
         )
     log.line(f"Media:      {settings.media}", console=True)
     log.line(f"Action:     {action}", console=True)
+    if (
+        settings.dry_run
+        and settings.mode == "refresh"
+        and not PRESETS[settings.media]["rewrite"]
+        and not settings.rewrite
+    ):
+        log.line(
+            f"Note:       {settings.media} defaults to verify-only; add --rewrite to run a full rewrite.",
+            console=True,
+        )
     log.line(f"Files:      {len(items)}", console=True)
     log.line(f"Data:       {human_bytes(total)}", console=True)
     if largest:
@@ -1720,14 +1761,12 @@ def preflight_and_maybe_stop(
         log.line(f"Interval:   {interval}", console=True)
     times = "put creation and modified times back" if settings.preserve_times else "leave timestamps as the copy updates them"
     log.line(f"Times:      {times}", console=True)
-    speed = []
-    if max_mbps:
-        speed.append(f"cap {max_mbps:g} MB/s")
+    speed = [f"cap {max_mbps:g} MB/s" if max_mbps else "uncapped"]
     if sleep_s:
         speed.append(f"{sleep_s:g}s between files")
     if settings.adapt and settings.mode == "refresh":
         speed.append(f"cool-down {cool:g}s if the drive stalls")
-    log.line("Speed:      " + (", ".join(speed) if speed else "no extra limit"), console=True)
+    log.line("Speed:      " + ", ".join(speed), console=True)
     if state:
         noun = "file" if len(state) == 1 else "files"
         log.line(f"On record:  {len(state)} {noun} with a saved hash", console=True)
@@ -2368,15 +2407,32 @@ def normalize_argv(argv: list[str]) -> list[str]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="diskrefresh.py",
-        description="Read a folder and, on a hard disk, rewrite each file so the stored copy is fresh.",
+        description=(
+            "Verify or refresh files in a folder "
+            "(rewrites by default on HDD; verifies by default on SSD/flash unless --rewrite is passed)."
+        ),
     )
     sub = parser.add_subparsers(dest="cmd")
 
     def add_common(command: argparse.ArgumentParser, refreshing: bool) -> None:
         command.add_argument("path", help="Folder, or a single file")
-        command.add_argument("--media", choices=sorted(PRESETS), default="hdd")
+        command.add_argument(
+            "--media",
+            choices=sorted(PRESETS),
+            default="hdd",
+            help=(
+                "Drive type preset: hdd (default: full rewrite), "
+                "ssd (default: verify; pass --rewrite to rewrite), "
+                "flash (default: verify, 40 MB/s cap; pass --rewrite to rewrite)"
+            ),
+        )
         command.add_argument("--sleep", type=float, default=None, help="Seconds to wait after each file")
-        command.add_argument("--max-mbps", type=float, default=None, help="Speed cap in megabytes per second")
+        command.add_argument(
+            "--max-mbps",
+            type=float,
+            default=None,
+            help="Speed cap in MB/s for any media (pass 0 for uncapped, including on flash)",
+        )
         command.add_argument("--cool-down", type=float, default=None, help="Pause, in seconds, when the drive stalls")
         command.add_argument("--no-adapt", action="store_true", help="Do not add a pause when the drive slows down")
         command.add_argument("--max-gb", type=float, default=None, help="Stop after about this many gigabytes (a trial)")
@@ -2415,7 +2471,7 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--include-sparse", action="store_true")
             command.add_argument("--allow-sleep", action="store_true", help="Let Windows sleep during the run")
 
-    add_common(sub.add_parser("refresh", help="Read files and rewrite them when the media is a hard disk"), True)
+    add_common(sub.add_parser("refresh", help="Read, rewrite, and verify files (requires --rewrite on ssd/flash)"), True)
     add_common(sub.add_parser("verify", help="Read files, check hashes, write nothing"), False)
     report = sub.add_parser("report", help="Show the saved journal for a folder")
     report.add_argument("path", nargs="?", default=None)
@@ -2467,7 +2523,7 @@ def settings_from_args(args, mode: str) -> Settings:
 
 def interactive() -> int:
     print("FileFresh")
-    print("Check one folder, and on a hard disk rewrite each file so the stored copy is fresh.")
+    print("Verify or refresh files in a folder (rewrites by default on HDD; verifies by default on SSD/flash).")
     print()
     try:
         raw = input("Folder or file: ").strip().strip('"')
@@ -2477,22 +2533,27 @@ def interactive() -> int:
         print("No folder given.")
         return 1
     print("Media:")
-    print("  1  hdd    rewrite the files (a spinning hard disk)")
-    print("  2  ssd    read and check only")
-    print("  3  flash  read and check only, with a slower speed cap")
+    print("  1  hdd    spinning hard disk (default: full rewrite, uncapped)")
+    print("  2  ssd    solid-state drive  (default: verify only, uncapped; full rewrite optional)")
+    print("  3  flash  USB stick / SD     (default: verify only, 40 MB/s cap; full rewrite optional)")
     try:
         choice = input("Choice [1]: ").strip().lower() or "1"
     except EOFError:
         return 1
     media = {"1": "hdd", "2": "ssd", "3": "flash"}.get(choice, choice if choice in PRESETS else "hdd")
+    default_action = "1" if PRESETS[media]["rewrite"] else "2"
     print("Action:")
-    print("  1  refresh")
-    print("  2  verify only")
+    if media == "hdd":
+        print("  1  refresh  read, rewrite, and verify each file (default for hdd)")
+        print("  2  verify   read and check hashes only (no writes)")
+    else:
+        print("  1  refresh  full rewrite and verify (refreshes old NAND charge; uses write wear)")
+        print(f"  2  verify   read and check hashes only (default for {media})")
     try:
-        action = input("Choice [1]: ").strip() or "1"
+        action = (input(f"Choice [{default_action}]: ").strip() or default_action).lower()
     except EOFError:
         return 1
-    mode = "verify" if action == "2" else "refresh"
+    mode = "verify" if action in ("2", "v", "verify") else "refresh"
     rewrite = False
     if mode == "refresh" and media in ("ssd", "flash"):
         print()
@@ -2505,6 +2566,21 @@ def interactive() -> int:
             rewrite = True
         else:
             mode = "verify"
+    preset_cap = PRESETS[media]["max_mbps"]
+    if preset_cap:
+        speed_prompt = f"Speed limit in MB/s [default {preset_cap:g}; 0 for uncapped]: "
+    else:
+        speed_prompt = "Speed limit in MB/s (Enter or 0 for uncapped): "
+    while True:
+        try:
+            raw_speed = input(speed_prompt)
+        except EOFError:
+            return 1
+        try:
+            max_mbps = parse_speed_cap(raw_speed)
+            break
+        except ValueError:
+            print("Enter a positive number in MB/s, 0 (or 'none') for uncapped, or press Enter for the default.")
     try:
         cap = input("Trial limit in GB, or Enter for the whole folder: ").strip()
     except EOFError:
@@ -2521,6 +2597,7 @@ def interactive() -> int:
         mode=mode,
         media=media,
         rewrite=rewrite,
+        max_mbps=max_mbps,
         max_gb=max_gb,
         yes=False,
         priority="low",
@@ -2665,6 +2742,13 @@ def _test_pure() -> None:
         _expect(guard.observe(40_000_000, 0.4) == 0, "baseline samples do not cool down")
     _expect(guard.observe(40_000_000, 8) >= 10, "a sudden stall cools down")
     _expect(guard.observe(1000, 0.05) == 0, "tiny samples are ignored")
+    _expect(parse_speed_cap("") is None, "empty speed cap keeps preset default")
+    _expect(parse_speed_cap("0") == 0.0 and parse_speed_cap("uncapped") == 0.0, "0 or uncapped disables cap")
+    _expect(parse_speed_cap("75") == 75.0 and parse_speed_cap("50 MB/s") == 50.0, "numeric speed cap")
+    _expect(effective_speeds(Settings(target=".", media="hdd", max_mbps=60.0))[1] == 60.0, "custom hdd cap")
+    _expect(effective_speeds(Settings(target=".", media="ssd", max_mbps=200.0))[1] == 200.0, "custom ssd cap")
+    _expect(effective_speeds(Settings(target=".", media="flash", max_mbps=None))[1] == 40.0, "default flash cap")
+    _expect(effective_speeds(Settings(target=".", media="flash", max_mbps=0.0))[1] is None, "uncapped flash override")
 
     class Fake:
         st_size = 2_000_000

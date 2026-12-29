@@ -42,15 +42,15 @@ Double-click `Start-Here.cmd` for the questions, or drop a folder onto that file
 
 ## Hard disk, SSD, or flash
 
-| Media | What it does by default |
-| --- | --- |
-| `hdd` | Reads each file and writes the same bytes back |
-| `ssd` | Reads and checks only |
-| `flash` | Reads and checks only, and caps speed at 40 MB/s |
+| Media | Default mode | Full rewrite | Default speed limit |
+| --- | --- | --- | --- |
+| `hdd` | Reads each file and writes the same bytes back | Default (`refresh`) | Uncapped (or `--max-mbps <N>`) |
+| `ssd` | Reads and checks only (`verify`) | Opt-in (`refresh --rewrite`) | Uncapped (or `--max-mbps <N>`) |
+| `flash` | Reads and checks only (`verify`) | Opt-in (`refresh --rewrite`) | `40 MB/s` (or `--max-mbps <N>`, `0` for uncapped) |
 
 ```
-py -3 diskrefresh.py verify "E:\USB"
-py -3 diskrefresh.py refresh "E:\USB" --media flash
+py -3 diskrefresh.py verify "E:\USB" --media flash
+py -3 diskrefresh.py refresh "E:\USB" --media flash --rewrite
 ```
 
 An SSD or a USB stick has no magnetic signal to refresh. Rewriting it uses wear and can make a cheap stick hot. A full read is the right check: if a file cannot be read, you hear about it before the stick dies. NAND that has sat unpowered for years can lose charge, and a rewrite helps that case. Pass `--rewrite` only when you want that and you accept the wear.
@@ -89,7 +89,7 @@ If a large transfer suddenly runs much slower than the ones before it, the scrip
 py -3 diskrefresh.py refresh "D:\MyArchive" --media hdd --max-mbps 30 --sleep 0.5 --cool-down 20
 ```
 
-`--sleep` is a fixed wait after every file. `--max-mbps` is a speed cap. `--no-adapt` turns the automatic rest off. `--background` drops Windows disk priority so the PC stays usable. The default is already a lower process priority. `--foreground` leaves it normal.
+`--sleep` is a fixed wait after every file. `--max-mbps` sets a read/write speed cap in MB/s on any media (pass `--max-mbps 0` to remove the default `40 MB/s` cap on `flash`; the interactive menu also asks for a custom MB/s limit or `0` for uncapped). `--no-adapt` turns the automatic rest off. `--background` drops Windows disk priority so the PC stays usable. The default is already a lower process priority. `--foreground` leaves it normal.
 
 The script asks Windows not to sleep while a refresh is running. The screen can still turn off. `--allow-sleep` disables that.
 
