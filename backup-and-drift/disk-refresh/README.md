@@ -191,7 +191,7 @@ Bit rot that is already in a file is reported, not repaired. Rewriting would onl
 ## Where the record is
 
 ```
-<disk-refresh>\.diskrefresh\jobs\<id>\
+<disk-refresh>\.diskrefresh\jobs\YYYY-MM-DD_HH-MM-SS-mmm_<id>\
   journal.jsonl    one line per file, including the SHA-256
   session.log
   summary.txt

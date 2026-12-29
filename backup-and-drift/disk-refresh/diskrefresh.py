@@ -266,8 +266,36 @@ def job_id_for(path: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
 
+def job_timestamp_prefix(now: datetime | None = None) -> str:
+    dt = datetime.now() if now is None else now
+    ms = dt.microsecond // 1000
+    return dt.strftime("%Y-%m-%d_%H-%M-%S-") + f"{ms:03d}"
+
+
 def default_state_root() -> str:
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), ".diskrefresh", "jobs")
+
+
+def state_dir_for(root: str, state_dir: str | None = None, base_dir: str | None = None) -> str:
+    if state_dir:
+        return os.path.abspath(state_dir)
+    base = default_state_root() if base_dir is None else base_dir
+    target_hash = job_id_for(root)
+    suffix = "_" + target_hash
+    if os.path.isdir(base):
+        try:
+            matches = [
+                name
+                for name in os.listdir(base)
+                if (name == target_hash or name.endswith(suffix))
+                and os.path.isdir(os.path.join(base, name))
+            ]
+        except OSError:
+            matches = []
+        if matches:
+            matches.sort()
+            return os.path.join(base, matches[-1])
+    return os.path.join(base, f"{job_timestamp_prefix()}_{target_hash}")
 
 
 def strip_win(path: str) -> str:
@@ -1733,11 +1761,7 @@ def scan(root: str, settings: Settings, log: Logger) -> tuple[list[Planned], lis
     items: list[Planned] = []
     leftovers: list[Leftover] = []
     root_dev = io_lstat(root).st_dev
-    state_dir = None
-    if settings.state_dir:
-        state_dir = os.path.abspath(settings.state_dir)
-    else:
-        state_dir = os.path.join(default_state_root(), job_id_for(root))
+    state_dir = state_dir_for(root, settings.state_dir)
     state_key = os.path.normcase(os.path.abspath(state_dir))
 
     def add_file(full: str, name: str) -> None:
@@ -1955,11 +1979,7 @@ def run_job(settings: Settings) -> int:
         print("Add --i-accept-risk if you accept that a power cut can damage the file being written.")
         return 1
 
-    state_dir = (
-        os.path.abspath(settings.state_dir)
-        if settings.state_dir
-        else os.path.join(default_state_root(), job_id_for(root))
-    )
+    state_dir = state_dir_for(root, settings.state_dir)
     journal_path = os.path.join(state_dir, "journal.jsonl")
     pause_path = settings.pause_file or os.path.join(state_dir, "PAUSE")
     log = Logger(None if settings.dry_run else None, settings.verbose)
@@ -3127,7 +3147,7 @@ def report(path: str | None, state_dir: str | None) -> int:
     else:
         assert path is not None
         target = os.path.realpath(path)
-        folder = os.path.join(default_state_root(), job_id_for(target))
+        folder = state_dir_for(target, None)
     journal = os.path.join(folder, "journal.jsonl")
     if not os.path.exists(journal):
         print(f"No journal at {journal}")
@@ -3266,6 +3286,24 @@ def _test_pure() -> None:
         == os.path.normcase(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".diskrefresh", "jobs")),
         "default state root is nested in app folder",
     )
+    sample_dt = datetime(2026, 12, 29, 19, 49, 58, 123456)
+    _expect(job_timestamp_prefix(sample_dt) == "2026-12-29_19-49-58-123", "millisecond job timestamp prefix")
+    with tempfile.TemporaryDirectory(prefix="filefresh-jobid-") as tmp_jobs:
+        target_a = os.path.join(tmp_jobs, "archive-a")
+        target_b = os.path.join(tmp_jobs, "archive-b")
+        jobs_root = os.path.join(tmp_jobs, "jobs")
+        os.makedirs(target_a)
+        os.makedirs(target_b)
+        os.makedirs(jobs_root)
+        first = state_dir_for(target_a, None, base_dir=jobs_root)
+        first_name = os.path.basename(first)
+        _expect(first_name.endswith("_" + job_id_for(target_a)), "new job dir ends with target hash")
+        _expect(len(first_name) == 23 + 1 + 16, f"unexpected timestamped job dir name: {first_name}")
+        os.makedirs(first)
+        _expect(state_dir_for(target_a, None, base_dir=jobs_root) == first, "reuses existing timestamped job dir")
+        legacy = os.path.join(jobs_root, job_id_for(target_b))
+        os.makedirs(legacy)
+        _expect(state_dir_for(target_b, None, base_dir=jobs_root) == legacy, "reuses legacy hash job dir")
 
     class Fake:
         st_size = 2_000_000
