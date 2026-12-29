@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 import traceback
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 
@@ -172,6 +173,45 @@ def human_bytes(n: float) -> str:
             return f"{value:.1f} {unit}"
         value /= 1024
     return f"{value:.1f} PB"
+
+
+def human_rate(bps: float | None) -> str:
+    if bps is None or bps <= 0:
+        return "-- MB/s"
+    return f"{human_bytes(bps)}/s"
+
+
+def format_bar(pct: float, width: int = 12) -> str:
+    clamped = max(0.0, min(100.0, pct))
+    filled = int(round((clamped / 100.0) * width))
+    return "[" + ("#" * filled) + ("-" * (width - filled)) + "]"
+
+
+def char_display_width(ch: str) -> int:
+    if unicodedata.combining(ch):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def fit_console_width(msg: str, width: int) -> str:
+    """Truncate and pad msg to `width` display columns so wide characters never wrap."""
+    out: list[str] = []
+    used = 0
+    for ch in msg:
+        if ch in ("\r", "\n", "\t"):
+            ch = " "
+        elif ord(ch) < 32:
+            continue
+        w = char_display_width(ch)
+        if used + w > width:
+            break
+        out.append(ch)
+        used += w
+    if used < width:
+        out.append(" " * (width - used))
+    return "".join(out)
 
 
 def human_seconds(seconds: float) -> str:
@@ -502,7 +542,7 @@ class Logger:
             return
         cols = shutil.get_terminal_size((80, 20)).columns
         width = max(20, cols - 1)
-        text = msg[:width].ljust(width)
+        text = fit_console_width(msg, width)
         print("\r" + text, end="", flush=True)
         self.progress_open = True
 
@@ -679,6 +719,53 @@ class Throttle:
         elif delay < -1:
             # Don't try to catch up with a burst after a stall.
             self.next_time = time.monotonic()
+
+
+class SpeedMeter:
+    """Rolling sliding-window transfer rate tracker (bytes/second)."""
+
+    def __init__(self, window_s: float = 4.0, min_dt: float = 0.15):
+        self.window_s = window_s
+        self.min_dt = min_dt
+        self.total_bytes = 0
+        self.points: collections.deque[tuple[float, int]] = collections.deque()
+        self.last_bps: float | None = None
+
+    def start(self, now: float | None = None) -> None:
+        t = time.monotonic() if now is None else now
+        if not self.points:
+            self.points.append((t, self.total_bytes))
+
+    def reset_window(self, now: float | None = None) -> None:
+        t = time.monotonic() if now is None else now
+        self.points.clear()
+        self.points.append((t, self.total_bytes))
+
+    def record(self, nbytes: int, now: float | None = None) -> float | None:
+        t = time.monotonic() if now is None else now
+        if not self.points:
+            self.points.append((t, self.total_bytes))
+        if nbytes > 0:
+            self.total_bytes += nbytes
+        self.points.append((t, self.total_bytes))
+        while len(self.points) > 2 and t - self.points[1][0] > self.window_s:
+            self.points.popleft()
+        return self.rate(t)
+
+    def rate(self, now: float | None = None) -> float | None:
+        if len(self.points) < 2:
+            return self.last_bps
+        t = self.points[-1][0] if now is None else max(now, self.points[-1][0])
+        while len(self.points) > 2 and t - self.points[1][0] > self.window_s:
+            self.points.popleft()
+        t0, b0 = self.points[0]
+        _t1, b1 = self.points[-1]
+        dt = t - t0
+        db = b1 - b0
+        if dt < self.min_dt or db <= 0:
+            return self.last_bps
+        self.last_bps = db / dt
+        return self.last_bps
 
 
 class DriveGuard:
@@ -1094,6 +1181,8 @@ def read_hashed(
 def copy_hashed(src: str, dst: str, control: Control, throttle: Throttle, on_bytes=None) -> tuple[str, int]:
     hasher = hashlib.sha256()
     total = 0
+    unflushed = 0
+    flush_step = 64 * 1024 * 1024
     with io_open(src, "rb") as source, io_open(dst, "wb") as dest:
         while True:
             control.phase = "copy"
@@ -1104,11 +1193,18 @@ def copy_hashed(src: str, dst: str, control: Control, throttle: Throttle, on_byt
             dest.write(chunk)
             hasher.update(chunk)
             total += len(chunk)
+            unflushed += len(chunk)
             throttle.account(len(chunk) * 2)
-            if on_bytes:
-                on_bytes(len(chunk))
+            if unflushed >= flush_step:
+                dest.flush()
+                os.fsync(dest.fileno())
+                if on_bytes:
+                    on_bytes(unflushed)
+                unflushed = 0
         dest.flush()
         os.fsync(dest.fileno())
+        if unflushed and on_bytes:
+            on_bytes(unflushed)
         if os.name != "nt":
             _drop_posix_cache(dest.fileno())
     return hasher.hexdigest(), total
@@ -1184,7 +1280,7 @@ def safe_refresh(
             raise VerifyError("File changed while it was being copied. Original was not modified.")
         if fault == "corrupt-temp":
             flip_first_byte(tmp)
-        readback, read_size = read_hashed(tmp, control, throttle, on_bytes=None, bypass_cache=True)
+        readback, read_size = read_hashed(tmp, control, throttle, on_bytes=on_bytes, bypass_cache=True)
         if readback != digest or read_size != size:
             raise VerifyError(
                 "The temporary copy did not match what was read. Original was not modified."
@@ -1200,7 +1296,7 @@ def safe_refresh(
         if not quick:
             if fault == "corrupt-final":
                 flip_first_byte(path)
-            final, final_size = read_hashed(path, control, throttle, on_bytes=None, bypass_cache=True)
+            final, final_size = read_hashed(path, control, throttle, on_bytes=on_bytes, bypass_cache=True)
             if final != digest or final_size != size:
                 restore_backup(path, bak)
                 restored, restored_size = read_hashed(path, control, throttle, on_bytes=None, bypass_cache=True)
@@ -1238,6 +1334,8 @@ def inplace_refresh(
     clear_readonly(path, meta)
     hasher = hashlib.sha256()
     pos = 0
+    unflushed = 0
+    flush_step = 64 * 1024 * 1024
     with io_open(path, "r+b", buffering=0) as handle:
         while True:
             control.poll()
@@ -1254,9 +1352,14 @@ def inplace_refresh(
                     raise OSError(f"Short write while refreshing {path}")
                 off += wrote
             pos += off
+            unflushed += len(chunk)
             throttle.account(len(chunk) * 2)
-            if on_bytes:
-                on_bytes(len(chunk))
+            if unflushed >= flush_step:
+                handle.flush()
+                os.fsync(handle.fileno())
+                if on_bytes:
+                    on_bytes(unflushed)
+                unflushed = 0
         if pos != meta.size or hasher.hexdigest() != expected:
             handle.flush()
             os.fsync(handle.fileno())
@@ -1265,9 +1368,11 @@ def inplace_refresh(
             )
         handle.flush()
         os.fsync(handle.fileno())
+        if unflushed and on_bytes:
+            on_bytes(unflushed)
         if os.name != "nt":
             _drop_posix_cache(handle.fileno())
-    final, final_size = read_hashed(path, control, throttle, on_bytes=None, bypass_cache=True)
+    final, final_size = read_hashed(path, control, throttle, on_bytes=on_bytes, bypass_cache=True)
     if final != expected or final_size != meta.size:
         raise CriticalError(
             "In-place rewrite did not read back the same bytes. This file may be damaged. Stopping."
@@ -1897,12 +2002,14 @@ def write_list(path: str, rows: list[str]) -> None:
 
 
 def render_summary(settings: Settings, totals: dict, finished: bool) -> str:
+    verified_bytes = int(totals.get("verified_bytes", 0))
+    verified_suffix = f" ({human_bytes(verified_bytes)})" if totals["verified"] else ""
     lines = [
         "",
         "Summary",
         f"  rewritten: {totals['rewritten']} ({human_bytes(totals['rewritten_bytes'])})",
         f"  already fresh: {totals['fresh']} ({human_bytes(totals['fresh_bytes'])})",
-        f"  verified on record: {totals['verified']}",
+        f"  verified on record: {totals['verified']}{verified_suffix}",
         f"  bit rot: {totals['bitrot']}",
         f"  read/write errors: {totals['errors']}",
         f"  skipped, not enough free space: {totals['space_skips']}",
@@ -1912,6 +2019,23 @@ def render_summary(settings: Settings, totals: dict, finished: bool) -> str:
         f"  skipped, hard link: {totals['hardlink']}",
         f"  skipped, other: {totals['other']}",
     ]
+    io_bytes = int(totals.get("io_bytes", 0))
+    elapsed_s = float(totals.get("elapsed_seconds", 0.0))
+    if io_bytes > 0 and elapsed_s >= 0.01:
+        avg_io = io_bytes / elapsed_s
+        eff_bytes = (
+            int(totals.get("rewritten_bytes", 0))
+            + int(totals.get("fresh_bytes", 0))
+            + verified_bytes
+        )
+        if settings.mode == "refresh" and totals.get("rewritten", 0) > 0 and eff_bytes > 0:
+            avg_eff = eff_bytes / elapsed_s
+            lines.append(
+                f"  speed: {human_rate(avg_io)} avg disk I/O "
+                f"({human_rate(avg_eff)} effective) in {human_seconds(elapsed_s)}"
+            )
+        else:
+            lines.append(f"  speed: {human_rate(avg_io)} avg in {human_seconds(elapsed_s)}")
     if settings.preserve_times:
         lines.append("  timestamps: original creation and modified times were put back")
     else:
@@ -1952,6 +2076,9 @@ def run_files(
         "fresh": 0,
         "fresh_bytes": 0,
         "verified": 0,
+        "verified_bytes": 0,
+        "io_bytes": 0,
+        "elapsed_seconds": 0.0,
         "bitrot": 0,
         "errors": 0,
         "space_skips": 0,
@@ -1977,13 +2104,19 @@ def run_files(
     handled = 0
     max_bytes = None if settings.max_gb is None else int(settings.max_gb * 1024 ** 3)
     started = time.monotonic()
+    paused_seconds = 0.0
+    meter = SpeedMeter(window_s=4.0, min_dt=0.15)
+    meter.start(started)
+    last_draw = 0.0
     last_status = 0.0
-    last_beat = 0.0
+    last_beat = started
+    last_rel = ""
 
-    def draw(current: str, current_done: int, current_size: int) -> None:
-        nonlocal last_status, last_beat
+    def draw(current: str, current_done: int, current_size: int, force_draw: bool = False) -> None:
+        nonlocal last_draw, last_status, last_beat
+        now = time.monotonic()
         overall = min(total_bytes, done_bytes + current_done)
-        elapsed = max(time.monotonic() - started, 0.001)
+        elapsed = max(now - started - paused_seconds, 0.001)
         rate = overall / elapsed
         remaining = max(0, total_bytes - overall)
         # The first tiny files make a nonsense ETA. Wait until the sample is real.
@@ -1992,17 +2125,26 @@ def run_files(
         else:
             eta = "estimating"
         pct = (100.0 * overall / total_bytes) if total_bytes else 100.0
+        live_bps = meter.rate(now)
+        speed_text = human_rate(live_bps)
+        speed_label = f"I/O {speed_text}" if settings.mode == "refresh" else speed_text
+        cols = shutil.get_terminal_size((80, 20)).columns
+        bar = format_bar(pct, 12 if cols >= 95 else 8)
         text = (
-            f"{pct:5.1f}%  {human_bytes(overall)} / {human_bytes(total_bytes)}  "
-            f"ETA {eta}  {current}"
+            f"{bar} {pct:5.1f}%  {human_bytes(overall)} / {human_bytes(total_bytes)}  "
+            f"{speed_label}  ETA {eta}  {current}"
         )
-        log.progress(text)
-        now = time.monotonic()
+        if force_draw or now - last_draw >= 0.08:
+            last_draw = now
+            log.progress(text)
         if now - last_beat >= 30:
             last_beat = now
-            log.line(text, console=True)
+            # Keep interactive terminals on a single in-place progress bar line;
+            # write periodic checkpoints only to session.log (or non-TTY pipes).
+            log.line(text, console=not sys.stdout.isatty())
         if now - last_status > 2:
             last_status = now
+            set_console_title(f"FileFresh - {pct:.1f}% ({speed_text}) - {root}")
             try:
                 atomic_json(
                     os.path.join(state_dir, "status.json"),
@@ -2012,6 +2154,8 @@ def run_files(
                         "percent": round(pct, 2),
                         "bytes_done": overall,
                         "bytes_total": total_bytes,
+                        "io_bytes_per_sec": round(live_bps, 1) if live_bps is not None else None,
+                        "io_speed": speed_text,
                         "rewritten": totals["rewritten"],
                         "fresh": totals["fresh"],
                         "bitrot": totals["bitrot"],
@@ -2024,7 +2168,13 @@ def run_files(
                 pass
 
     for item in items:
-        control.wait_if_paused()
+        if control.pause_requested or control.pause_file_active():
+            pause_started = time.monotonic()
+            control.wait_if_paused()
+            paused_seconds += max(0.0, time.monotonic() - pause_started)
+            meter.reset_window()
+        else:
+            control.wait_if_paused()
         if control.quit_now:
             totals["user_quit"] = True
             totals["stopped_early"] = True
@@ -2055,12 +2205,14 @@ def run_files(
             break
 
         budget += item.size
-        clock = {"n": 0, "io": False, "seconds": 0.0}
+        last_rel = item.rel
+        clock = {"n": 0, "passes": 1, "io": False, "seconds": 0.0}
 
         def on_bytes(n: int, _box=clock, _item=item) -> None:
             _box["n"] += n
-            # The first read fills the bar. Later check-reads do not push it past the file.
-            shown = min(_item.size, _box["n"])
+            meter.record(n)
+            passes = max(1, int(_box["passes"]))
+            shown = min(_item.size, _box["n"] // passes)
             draw(_item.rel, shown, _item.size)
 
         draw(item.rel, 0, item.size)
@@ -2107,6 +2259,7 @@ def run_files(
             totals["fresh_bytes"] += item.size
         elif outcome == "verified":
             totals["verified"] += 1
+            totals["verified_bytes"] += item.size
         elif outcome == "bitrot":
             totals["bitrot"] += 1
             totals["bitrot_paths"].append(item.rel)
@@ -2141,10 +2294,27 @@ def run_files(
         if delay:
             log.line(
                 f"Drive slowed to a crawl. Cooling down for {delay:.0f}s.",
-                console=True,
+                console=settings.verbose or not sys.stdout.isatty(),
             )
             control.phase = "cooldown"
-            control.sleep_interruptible(delay)
+            cool_started = time.monotonic()
+            cool_end = cool_started + delay
+            while True:
+                left = cool_end - time.monotonic()
+                if left <= 0:
+                    break
+                pct_now = (100.0 * done_bytes / total_bytes) if total_bytes else 100.0
+                cols = shutil.get_terminal_size((80, 20)).columns
+                bar = format_bar(pct_now, 12 if cols >= 95 else 8)
+                log.progress(
+                    f"{bar} {pct_now:5.1f}%  {human_bytes(done_bytes)} / {human_bytes(total_bytes)}  "
+                    f"cooling down {left:.0f}s  {item.rel}"
+                )
+                control.sleep_interruptible(min(1.0, left))
+                if control.quit_now or control.pause_requested:
+                    break
+            paused_seconds += max(0.0, time.monotonic() - cool_started)
+            meter.reset_window()
             control.phase = "idle"
         if sleep_s and outcome != "stop":
             control.sleep_interruptible(sleep_s)
@@ -2153,6 +2323,11 @@ def run_files(
             totals["stopped_early"] = True
             break
 
+    if items and not totals["stopped_early"]:
+        draw(last_rel, 0, 0, force_draw=True)
+    totals["io_bytes"] = meter.total_bytes
+    totals["elapsed_seconds"] = round(max(time.monotonic() - started - paused_seconds, 0.001), 3)
+    set_console_title("FileFresh - " + root)
     log.end_progress()
     return totals
 
@@ -2230,6 +2405,31 @@ def process_one(
         return "hardlink"
 
     old = state.get(rel)
+    expected_passes = 1
+    if settings.mode == "refresh":
+        likely_same = (
+            old is not None
+            and bool(old.get("sha256"))
+            and int(old.get("size", -1)) == meta.size
+            and abs(int(old.get("mtime_ns", 0)) - meta.mtime_ns) <= MTIME_SLOP_NS
+        )
+        already_done = bool(
+            old
+            and old.get("campaign_id") == campaign.get("campaign_id")
+            and old.get("status") == "ok"
+            and old.get("action") in ("refreshed", "fresh")
+        )
+        if settings.force or not (likely_same and (already_done or not rewrite_due(old, settings.interval_days, False))):
+            use_ip = settings.in_place or meta.nlink > 1
+            expected_passes = 3 if (use_ip or settings.quick) else 4
+    clock["passes"] = expected_passes
+
+    def _file_rate() -> str:
+        dt = time.monotonic() - started
+        if clock["n"] <= 0 or dt < 0.005:
+            return ""
+        return f"  {human_rate(clock['n'] / dt):>12}"
+
     preserve = settings.preserve_times
     outcome = "other"
     did_io = False
@@ -2296,7 +2496,7 @@ def process_one(
                 old.get("rewritten_at") if old else None,
                 why,
             )
-            log.line(f"fresh  {human_bytes(size):>10}  {rel}", console=settings.verbose)
+            log.line(f"fresh  {human_bytes(size):>10}{_file_rate()}  {rel}", console=settings.verbose)
             return "fresh"
         if settings.mode == "refresh" and kind == "changed" and not settings.force:
             remember(
@@ -2312,12 +2512,12 @@ def process_one(
                 now_iso(),
                 "content changed since the last record; left as-is because that write is recent",
             )
-            log.line(f"changed, recorded, not rewritten  {rel}", console=True)
+            log.line(f"changed, recorded, not rewritten  {rel}", console=settings.verbose)
             return "verified"
         if settings.mode == "verify":
             rewritten_at = old.get("rewritten_at") if old and kind == "match" else (now_iso() if kind == "changed" else None)
             remember(journal, state, campaign, rel, "verified", "ok", digest, size, meta.mtime_ns, rewritten_at, kind)
-            log.line(f"verified  {human_bytes(size):>10}  {rel}", console=settings.verbose)
+            log.line(f"verified  {human_bytes(size):>10}{_file_rate()}  {rel}", console=settings.verbose)
             return "verified"
 
         use_inplace = settings.in_place or meta.nlink > 1
@@ -2362,7 +2562,7 @@ def process_one(
                 ) from exc
             return "error"
         remember(journal, state, campaign, rel, "refreshed", "ok", digest, size, meta.mtime_ns, now_iso(), detail)
-        log.line(f"refreshed  {human_bytes(size):>10}  {rel}", console=settings.verbose)
+        log.line(f"refreshed  {human_bytes(size):>10}{_file_rate()}  {rel}", console=settings.verbose)
         outcome = "rewritten"
         return outcome
     finally:
@@ -2742,6 +2942,17 @@ def _test_pure() -> None:
         _expect(guard.observe(40_000_000, 0.4) == 0, "baseline samples do not cool down")
     _expect(guard.observe(40_000_000, 8) >= 10, "a sudden stall cools down")
     _expect(guard.observe(1000, 0.05) == 0, "tiny samples are ignored")
+    meter = SpeedMeter(window_s=4.0, min_dt=0.15)
+    meter.start(10.0)
+    _expect(meter.record(1024, now=10.05) is None, "sub-threshold dt returns None")
+    _expect(human_rate(None) == "-- MB/s", "empty rate formatting")
+    bps = meter.record(10 * 1024 * 1024 - 1024, now=10.5)
+    _expect(bps is not None and abs(bps - 20 * 1024 * 1024) < 1024, f"expected ~20 MB/s, got {bps}")
+    _expect(human_rate(bps) == "20.0 MB/s", f"formatted rate {human_rate(bps)}")
+    bps2 = meter.record(20 * 1024 * 1024, now=15.0)
+    _expect(bps2 is not None and abs(bps2 - (20 * 1024 * 1024) / 4.5) < 2048, f"sliding window rate {bps2}")
+    meter.reset_window(25.0)
+    _expect(meter.rate(25.02) == bps2, "keeps previous rate briefly across pause reset")
     _expect(parse_speed_cap("") is None, "empty speed cap keeps preset default")
     _expect(parse_speed_cap("0") == 0.0 and parse_speed_cap("uncapped") == 0.0, "0 or uncapped disables cap")
     _expect(parse_speed_cap("75") == 75.0 and parse_speed_cap("50 MB/s") == 50.0, "numeric speed cap")
@@ -2749,6 +2960,9 @@ def _test_pure() -> None:
     _expect(effective_speeds(Settings(target=".", media="ssd", max_mbps=200.0))[1] == 200.0, "custom ssd cap")
     _expect(effective_speeds(Settings(target=".", media="flash", max_mbps=None))[1] == 40.0, "default flash cap")
     _expect(effective_speeds(Settings(target=".", media="flash", max_mbps=0.0))[1] is None, "uncapped flash override")
+    _expect(format_bar(50.0, 10) == "[#####-----]", "progress bar 50%")
+    fitted = fit_console_width("abc漢字def", 6)
+    _expect(fitted == "abc漢 ", f"wide char display truncation: {fitted!r}")
 
     class Fake:
         st_size = 2_000_000
