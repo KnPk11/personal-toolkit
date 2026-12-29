@@ -622,6 +622,7 @@ class Control:
         self.ignore_pause = False
         self.continue_now = False
         self.phase = "idle"
+        self.io_op = ""
         self._announced = False
         self._old_term = None
         self._prev_int = None
@@ -1212,6 +1213,7 @@ def _read_hashed_unbuffered_win32(
     try:
         while True:
             control.phase = "read"
+            control.io_op = "R"
             control.check_point()
             ok = kernel32.ReadFile(handle, buf, CHUNK, ctypes.byref(got), None)
             if not ok:
@@ -1259,6 +1261,7 @@ def read_hashed(
             _drop_posix_cache(fd)
         while True:
             control.phase = "read"
+            control.io_op = "R"
             control.check_point()
             chunk = handle.read(CHUNK)
             if not chunk:
@@ -1326,6 +1329,9 @@ def copy_flash(src: str, dest, size: int, control: Control, throttle: Throttle,
         while total < size:
             length = min(len(buf), size - total)
             filled = 0
+            control.io_op = "R"
+            if on_bytes:
+                on_bytes(0)
             while filled < length:
                 control.check_point()
                 n = source.readinto(buf[filled:min(filled + CHUNK, length)])
@@ -1337,6 +1343,9 @@ def copy_flash(src: str, dest, size: int, control: Control, throttle: Throttle,
                 if on_bytes:
                     on_bytes(n)
 
+            control.io_op = "W"
+            if on_bytes:
+                on_bytes(0)
             for offset in range(0, length, CHUNK):
                 control.check_point()
                 start = time.monotonic()
@@ -1378,6 +1387,7 @@ def copy_hashed(src: str, dest, control: Control, throttle: Throttle, on_bytes=N
     with io_open(src, "rb") as source:
         while True:
             control.phase = "copy"
+            control.io_op = "RW"
             control.check_point()
             chunk = source.read(CHUNK)
             if not chunk:
@@ -1650,6 +1660,7 @@ def safe_refresh(
         raise
     finally:
         control.phase = "idle"
+        control.io_op = ""
         if cleanup is not None and not stable_ids:
             control.note(f"Temporary file left for inspection: {tmp}")
         elif cleanup is not None:
@@ -1670,6 +1681,7 @@ def inplace_refresh(
 ) -> None:
     """Rewrite the same file. There is no second copy if the power fails mid-file."""
     control.phase = "inplace"
+    control.io_op = "RW"
     if touched is not None:
         touched["v"] = True
     clear_readonly(path, meta)
@@ -1719,6 +1731,7 @@ def inplace_refresh(
             "In-place rewrite did not read back the same bytes. This file may be damaged. Stopping."
         )
     control.phase = "idle"
+    control.io_op = ""
 
 
 def atomic_json(path: str, payload: dict) -> None:
@@ -2402,6 +2415,7 @@ def run_files(
     last_status = 0.0
     last_beat = started
     last_rel = ""
+    last_io_op = ""
 
     def draw(current: str, current_done: int, current_size: int, force_draw: bool = False) -> None:
         nonlocal last_draw, last_status, last_beat
@@ -2418,7 +2432,8 @@ def run_files(
         pct = (100.0 * overall / total_bytes) if total_bytes else 100.0
         live_bps = meter.rate(now)
         speed_text = human_rate(live_bps)
-        speed_label = f"I/O {speed_text}" if settings.mode == "refresh" else speed_text
+        op = control.io_op or ("R" if settings.mode == "verify" else "I/O")
+        speed_label = f"{op} {speed_text}"
         cols = shutil.get_terminal_size((80, 20)).columns
         bar = format_bar(pct, 12 if cols >= 95 else 8)
         text = (
@@ -2435,7 +2450,7 @@ def run_files(
             log.line(text, console=not sys.stdout.isatty())
         if now - last_status > 2:
             last_status = now
-            set_console_title(f"FileFresh - {pct:.1f}% ({speed_text}) - {root}")
+            set_console_title(f"FileFresh - {pct:.1f}% ({speed_label}) - {root}")
             try:
                 atomic_json(
                     os.path.join(state_dir, "status.json"),
@@ -2445,6 +2460,7 @@ def run_files(
                         "percent": round(pct, 2),
                         "bytes_done": overall,
                         "bytes_total": total_bytes,
+                        "io_op": op,
                         "io_bytes_per_sec": round(live_bps, 1) if live_bps is not None else None,
                         "io_speed": speed_text,
                         "rewritten": totals["rewritten"],
@@ -2500,11 +2516,18 @@ def run_files(
         clock = {"n": 0, "passes": 1, "io": False, "seconds": 0.0}
 
         def on_bytes(n: int, _box=clock, _item=item) -> None:
-            _box["n"] += n
-            meter.record(n)
+            nonlocal last_io_op
+            op_changed = bool(control.io_op and control.io_op != last_io_op)
+            if op_changed:
+                if last_io_op:
+                    meter.reset_window()
+                last_io_op = control.io_op
+            if n > 0:
+                _box["n"] += n
+                meter.record(n)
             passes = max(1, int(_box["passes"]))
             shown = min(_item.size, _box["n"] // passes)
-            draw(_item.rel, shown, _item.size)
+            draw(_item.rel, shown, _item.size, force_draw=op_changed)
 
         draw(item.rel, 0, item.size)
         try:
@@ -3411,15 +3434,23 @@ def _test_flash_copy() -> None:
         control.note = lambda msg: None
         throttle = Throttle(None)
         progress = []
+        seen_ops = []
+
+        def record_progress(n: int) -> None:
+            progress.append(n)
+            if not seen_ops or seen_ops[-1] != control.io_op:
+                seen_ops.append(control.io_op)
+
         with tempfile.TemporaryFile() as out, patch.object(os, "fsync", wraps=os.fsync) as sync, \
                 patch.object(guard, "observe", side_effect=[0, 15, 0, 0, 0, 0, 0]), \
                 patch.object(control, "sleep_interruptible") as rest:
-            digest, count = copy_flash(str(path), out, len(payload), control, throttle, guard, progress.append)
+            digest, count = copy_flash(str(path), out, len(payload), control, throttle, guard, record_progress)
             rest.assert_called_once_with(15)
             _expect(sync.call_count == 3, "one flush per batch including short tail")
             out.seek(0)
             _expect(out.read() == payload and count == len(payload), "batched bytes")
             _expect(sum(progress) == 2 * count, "both directions counted")
+            _expect(seen_ops == ["R", "W", "R", "W", "R", "W"], f"expected R/W batch ops, got {seen_ops}")
             _expect(digest == hashlib.sha256(payload).hexdigest(), "batched hash")
 
         with patch.object(control, "check_point", side_effect=[None] * 4 + [UserQuit("stop")]):
