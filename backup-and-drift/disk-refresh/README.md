@@ -30,7 +30,7 @@ Copy this whole folder to the Windows PC. Keep it on the internal disk, not on t
    py -3 diskrefresh.py refresh "D:\MyArchive" --media hdd --max-gb 1
    ```
 
-   It asks before it writes. The same command again continues where it left off.
+   It asks before it writes and saves a timestamped `%` checkpoint when it stops. Running the exact same command again fast-forwards past already-completed files and does the next 1 GB chunk (or drop `--max-gb 1` to finish the rest).
 
 4. Refresh the rest:
 

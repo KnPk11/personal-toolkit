@@ -168,6 +168,10 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def local_stamp() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def ns_to_iso(ns: int) -> str:
     return datetime.fromtimestamp(ns // 1_000_000_000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -469,6 +473,45 @@ def campaign_done(old: dict | None, campaign_id: str, digest: str) -> bool:
     if old.get("status") != "ok" or old.get("sha256") != digest:
         return False
     return old.get("action") in ("refreshed", "fresh")
+
+
+def already_completed_in_campaign(
+    item: Planned,
+    old: dict | None,
+    campaign_id: str,
+    settings: Settings,
+) -> bool:
+    """True when an unfinished campaign already completed this unchanged file."""
+    if not campaign_id or settings.force or settings.new_run or not old:
+        return False
+    if old.get("campaign_id") != campaign_id or old.get("status") != "ok" or not old.get("sha256"):
+        return False
+    if int(old.get("size", -1)) != item.size or abs(int(old.get("mtime_ns", 0)) - item.mtime_ns) > MTIME_SLOP_NS:
+        return False
+    if settings.mode == "verify":
+        return old.get("action") in ("refreshed", "fresh", "verified")
+    return old.get("action") in ("refreshed", "fresh")
+
+
+def campaign_progress(
+    items: list[Planned],
+    state: dict,
+    campaign_id: str,
+    settings: Settings,
+) -> tuple[int, int, int, int, float]:
+    total_files = len(items)
+    total_bytes = sum(item.size for item in items)
+    done_files = 0
+    done_bytes = 0
+    for item in items:
+        if already_completed_in_campaign(item, state.get(item.rel), campaign_id, settings):
+            done_files += 1
+            done_bytes += item.size
+    if total_bytes > 0:
+        pct = 100.0 * done_bytes / total_bytes
+    else:
+        pct = (100.0 * done_files / total_files) if total_files else 100.0
+    return done_files, total_files, done_bytes, total_bytes, round(pct, 1)
 
 
 def pid_alive(pid: int) -> bool:
@@ -2000,6 +2043,9 @@ def run_job(settings: Settings) -> int:
     # Logger is attached for real once the lock is held. Dry-run stays console-only.
     lock = JobLock(os.path.join(state_dir, "lock"))
     journal = None
+    campaign: dict | None = None
+    items: list[Planned] = []
+    state: dict = {}
     control = Control(pause_path, settings.keys)
     sleep_restore = lambda: None
     exit_code = 0
@@ -2036,7 +2082,7 @@ def run_job(settings: Settings) -> int:
                 "The default log folder is .diskrefresh/jobs next to this script. Pass --state-dir to put it somewhere else."
             )
 
-        campaign = begin_campaign(settings, root, state_dir, log)
+        campaign = begin_campaign(settings, root, state_dir, items, state, log)
         control.install()
         set_console_title("FileFresh - " + root)
         if settings.mode == "refresh" and not settings.allow_sleep:
@@ -2067,13 +2113,24 @@ def run_job(settings: Settings) -> int:
             totals["error_paths"].extend(item.path + "  inspect manually" for item in leftovers)
             if scan_counts["unreadable"]:
                 totals["error_paths"].append(f"{scan_counts['unreadable']} unreadable scan entries. See session.log.")
-        exit_code = finish_campaign(settings, state_dir, campaign, totals, log)
+        exit_code = finish_campaign(settings, state_dir, campaign, items, state, totals, log)
         return exit_code
     except UserQuit as exc:
         log.warn(str(exc))
+        if campaign is not None:
+            _df, _tf, db, tb, _pct, cp = save_campaign_checkpoint(
+                state_dir, campaign, items, state, settings, finished=False
+            )
+            log.line(
+                f"Checkpoint saved: {cp} ({human_bytes(db)} / {human_bytes(tb)}). "
+                "Run the same command to continue.",
+                console=True,
+            )
         return 4
     except CriticalError as exc:
         log.error(str(exc))
+        if campaign is not None:
+            save_campaign_checkpoint(state_dir, campaign, items, state, settings, finished=False)
         return 2
     finally:
         if journal:
@@ -2170,6 +2227,21 @@ def preflight_and_maybe_stop(
     if state:
         noun = "file" if len(state) == 1 else "files"
         log.line(f"On record:  {len(state)} {noun} with a saved hash", console=True)
+    resumable = load_resumable_campaign(settings, root, state_dir)
+    if resumable:
+        done_f, total_f, done_b, total_b, pct = campaign_progress(
+            items, state, str(resumable.get("campaign_id", "")), settings
+        )
+        saved_at = resumable.get("checkpoint") or resumable.get("updated") or "previous session"
+        log.line(
+            f"Resume:     {pct:.1f}% done ({done_f}/{total_f} files, "
+            f"{human_bytes(done_b)} / {human_bytes(total_b)}) — checkpoint {saved_at}",
+            console=True,
+        )
+        log.line(
+            f"Remaining:  {max(0, total_f - done_f)} files ({human_bytes(max(0, total_b - done_b))}) left in this pass",
+            console=True,
+        )
     if likely_fresh and settings.dry_run:
         log.line(
             f"Estimate:   {likely_fresh} files have the same size and modified time as the saved hash.",
@@ -2233,18 +2305,67 @@ def preflight_and_maybe_stop(
     return None, items
 
 
-def begin_campaign(settings: Settings, root: str, state_dir: str, log: Logger) -> dict:
+def load_resumable_campaign(settings: Settings, root: str, state_dir: str) -> dict | None:
+    if settings.new_run or settings.force:
+        return None
     path = os.path.join(state_dir, "job.json")
-    previous: dict = {}
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as handle:
-                previous = json.load(handle)
-        except (OSError, json.JSONDecodeError):
-            previous = {}
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            previous = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return None
     same_target = os.path.normcase(previous.get("target", "")) == os.path.normcase(root)
-    resume = bool(previous) and previous.get("finished") is False and same_target and not settings.new_run
-    campaign_id = previous.get("campaign_id") if resume and previous.get("campaign_id") else uuid.uuid4().hex
+    prev_mode = previous.get("mode")
+    same_mode = prev_mode is None or prev_mode == settings.mode
+    if previous.get("finished") is False and same_target and same_mode and previous.get("campaign_id"):
+        return previous
+    return None
+
+
+def save_campaign_checkpoint(
+    state_dir: str,
+    campaign: dict,
+    items: list[Planned],
+    state: dict,
+    settings: Settings,
+    *,
+    finished: bool = False,
+) -> tuple[int, int, int, int, float, str]:
+    cid = str(campaign.get("campaign_id", ""))
+    done_files, total_files, done_bytes, total_bytes, pct = campaign_progress(items, state, cid, settings)
+    if finished:
+        pct = 100.0
+        done_files = total_files
+        done_bytes = total_bytes
+    checkpoint = f"{local_stamp()} ({pct:.1f}%)"
+    campaign["finished"] = finished
+    campaign["percent"] = pct
+    campaign["checkpoint"] = checkpoint
+    campaign["files_done"] = done_files
+    campaign["files_total"] = total_files
+    campaign["bytes_done"] = done_bytes
+    campaign["bytes_total"] = total_bytes
+    campaign["updated"] = now_iso()
+    try:
+        atomic_json(os.path.join(state_dir, "job.json"), campaign)
+    except OSError:
+        pass
+    return done_files, total_files, done_bytes, total_bytes, pct, checkpoint
+
+
+def begin_campaign(
+    settings: Settings,
+    root: str,
+    state_dir: str,
+    items: list[Planned],
+    state: dict,
+    log: Logger,
+) -> dict:
+    previous = load_resumable_campaign(settings, root, state_dir)
+    resume = previous is not None
+    campaign_id = previous["campaign_id"] if previous else uuid.uuid4().hex
     payload = {
         "target": root,
         "campaign_id": campaign_id,
@@ -2253,27 +2374,44 @@ def begin_campaign(settings: Settings, root: str, state_dir: str, log: Logger) -
         "resumed": resume,
         "mode": settings.mode,
         "media": settings.media,
-        "started": now_iso(),
+        "started": previous.get("started", now_iso()) if previous else now_iso(),
         "updated": now_iso(),
     }
-    atomic_json(path, payload)
+    done_f, total_f, done_b, total_b, pct, _cp = save_campaign_checkpoint(
+        state_dir, payload, items, state, settings, finished=False
+    )
     if resume:
-        log.line("Resuming the unfinished run. Files it already refreshed are checked, not written again.", console=True)
+        log.line(
+            f"Resuming from {pct:.1f}% ({done_f}/{total_f} files, "
+            f"{human_bytes(done_b)} / {human_bytes(total_b)} already done in this pass).",
+            console=True,
+        )
     return payload
 
 
-def finish_campaign(settings: Settings, state_dir: str, campaign: dict, totals: dict, log: Logger) -> int:
-    finished = not totals["stopped_early"] and not (totals["space_skips"] or totals["errors"] or totals["bitrot"])
-    campaign["finished"] = finished
-    campaign["updated"] = now_iso()
+def finish_campaign(
+    settings: Settings,
+    state_dir: str,
+    campaign: dict,
+    items: list[Planned],
+    state: dict,
+    totals: dict,
+    log: Logger,
+) -> int:
+    finished = not totals["stopped_early"] and not (
+        totals.get("deferred", 0) or totals["space_skips"] or totals["errors"] or totals["bitrot"]
+    )
     campaign["totals"] = {key: totals[key] for key in totals if key != "bitrot_paths" and key != "error_paths"}
+    _df, _tf, _db, _tb, _pct, checkpoint = save_campaign_checkpoint(
+        state_dir, campaign, items, state, settings, finished=finished
+    )
     try:
         atomic_json(os.path.join(state_dir, "job.json"), campaign)
     except OSError as exc:
         log.warn(f"Could not update job.json: {exc}")
     write_list(os.path.join(state_dir, "bitrot.txt"), totals["bitrot_paths"])
     write_list(os.path.join(state_dir, "errors.txt"), totals["error_paths"])
-    summary = render_summary(settings, totals, finished)
+    summary = render_summary(settings, totals, finished, checkpoint=checkpoint)
     log.line(summary, console=True)
     try:
         with open(os.path.join(state_dir, "summary.txt"), "w", encoding="utf-8", newline="\n") as handle:
@@ -2302,7 +2440,7 @@ def write_list(path: str, rows: list[str]) -> None:
         pass
 
 
-def render_summary(settings: Settings, totals: dict, finished: bool) -> str:
+def render_summary(settings: Settings, totals: dict, finished: bool, checkpoint: str = "") -> str:
     verified_bytes = int(totals.get("verified_bytes", 0))
     verified_suffix = f" ({human_bytes(verified_bytes)})" if totals["verified"] else ""
     lines = [
@@ -2310,6 +2448,12 @@ def render_summary(settings: Settings, totals: dict, finished: bool) -> str:
         "Summary",
         f"  rewritten: {totals['rewritten']} ({human_bytes(totals['rewritten_bytes'])})",
         f"  already fresh: {totals['fresh']} ({human_bytes(totals['fresh_bytes'])})",
+    ]
+    if totals.get("resumed", 0):
+        lines.append(
+            f"  resumed from checkpoint: {totals['resumed']} ({human_bytes(totals.get('resumed_bytes', 0))})"
+        )
+    lines.extend([
         f"  verified on record: {totals['verified']}{verified_suffix}",
         f"  bit rot: {totals['bitrot']}",
         f"  read/write errors: {totals['errors']}",
@@ -2319,7 +2463,7 @@ def render_summary(settings: Settings, totals: dict, finished: bool) -> str:
         f"  skipped, not stored locally: {totals['offline']}",
         f"  skipped, hard link: {totals['hardlink']}",
         f"  skipped, other: {totals['other']}",
-    ]
+    ])
     io_bytes = int(totals.get("io_bytes", 0))
     elapsed_s = float(totals.get("elapsed_seconds", 0.0))
     if io_bytes > 0 and elapsed_s >= 0.01:
@@ -2355,6 +2499,8 @@ def render_summary(settings: Settings, totals: dict, finished: bool) -> str:
         lines.append("  This pass walked the whole file list.")
     elif totals["errors"] or totals["bitrot"] or totals["space_skips"]:
         lines.append("  Incomplete pass. Review the errors and skipped files before retrying.")
+    elif checkpoint:
+        lines.append(f"  Checkpoint saved: {checkpoint}. Run the same command again to continue.")
     else:
         lines.append("  This pass stopped early. Run the same command again to continue.")
     return "\n".join(lines)
@@ -2379,6 +2525,8 @@ def run_files(
         "rewritten_bytes": 0,
         "fresh": 0,
         "fresh_bytes": 0,
+        "resumed": 0,
+        "resumed_bytes": 0,
         "verified": 0,
         "verified_bytes": 0,
         "io_bytes": 0,
@@ -2390,6 +2538,7 @@ def run_files(
         "encrypted": 0,
         "offline": 0,
         "hardlink": 0,
+        "deferred": 0,
         "other": 0,
         "bitrot_paths": [],
         "error_paths": [],
@@ -2402,7 +2551,14 @@ def run_files(
         start_at = settings.start_at.replace("\\", "/").lstrip("./")
         if os.name != "nt":
             start_at = settings.start_at
+    cid = str(campaign.get("campaign_id", ""))
+    resumed_rels: set[str] = set()
+    if campaign.get("resumed") and cid and not settings.force:
+        for item in items:
+            if already_completed_in_campaign(item, state.get(item.rel), cid, settings):
+                resumed_rels.add(item.rel)
     total_bytes = sum(item.size for item in items)
+    initial_done_bytes = sum(item.size for item in items if item.rel in resumed_rels)
     done_bytes = 0
     budget = 0
     handled = 0
@@ -2421,11 +2577,12 @@ def run_files(
         nonlocal last_draw, last_status, last_beat
         now = time.monotonic()
         overall = min(total_bytes, done_bytes + current_done)
+        session_done = max(0, overall - initial_done_bytes)
         elapsed = max(now - started - paused_seconds, 0.001)
-        rate = overall / elapsed
+        rate = session_done / elapsed
         remaining = max(0, total_bytes - overall)
         # The first tiny files make a nonsense ETA. Wait until the sample is real.
-        if overall >= 1024 * 1024 or elapsed >= 3:
+        if session_done >= 1024 * 1024 or elapsed >= 3:
             eta = human_seconds(remaining / rate) if rate > 0 else "unknown"
         else:
             eta = "estimating"
@@ -2448,6 +2605,7 @@ def run_files(
             # Keep interactive terminals on a single in-place progress bar line;
             # write periodic checkpoints only to session.log (or non-TTY pipes).
             log.line(text, console=not sys.stdout.isatty())
+            save_campaign_checkpoint(state_dir, campaign, items, state, settings, finished=False)
         if now - last_status > 2:
             last_status = now
             set_console_title(f"FileFresh - {pct:.1f}% ({speed_label}) - {root}")
@@ -2475,6 +2633,11 @@ def run_files(
                 pass
 
     for item in items:
+        if item.rel in resumed_rels:
+            done_bytes += item.size
+            totals["resumed"] += 1
+            totals["resumed_bytes"] += item.size
+            continue
         if control.pause_requested or control.pause_file_active():
             pause_started = time.monotonic()
             control.wait_if_paused()
@@ -2496,6 +2659,7 @@ def run_files(
                 f"deferred, larger than --max-gb  {item.rel}  {human_bytes(item.size)}",
                 console=True,
             )
+            totals["deferred"] += 1
             totals["other"] += 1
             done_bytes += item.size
             continue
@@ -3159,8 +3323,14 @@ def report(path: str | None, state_dir: str | None) -> int:
                     data = json.load(handle)
             except (OSError, json.JSONDecodeError):
                 continue
-            state = "finished" if data.get("finished") else "unfinished"
-            print(f"{state:12}  {data.get('updated', '')}  {data.get('target', name)}")
+            state_label = "finished" if data.get("finished") else "unfinished"
+            pct_val = data.get("percent")
+            if isinstance(pct_val, (int, float)):
+                pct_str = f"{float(pct_val):5.1f}%"
+            else:
+                pct_str = "100.0%" if data.get("finished") else "   -- "
+            when = data.get("checkpoint") or data.get("updated", "")
+            print(f"{state_label:10}  {pct_str}  {when:28}  {data.get('target', name)}")
         if not found:
             print("No FileFresh jobs yet.")
         return 0
@@ -3189,6 +3359,23 @@ def report(path: str | None, state_dir: str | None) -> int:
             counts[entry.get("action", "?")] += 1
             if entry.get("path"):
                 latest[entry["path"]] = entry
+    job_file = os.path.join(folder, "job.json")
+    if os.path.isfile(job_file):
+        try:
+            with open(job_file, "r", encoding="utf-8") as handle:
+                job_data = json.load(handle)
+            state_label = "finished" if job_data.get("finished") else "unfinished"
+            cp = job_data.get("checkpoint") or job_data.get("updated", "")
+            bd = job_data.get("bytes_done")
+            bt = job_data.get("bytes_total")
+            size_part = (
+                f" ({human_bytes(int(bd))} / {human_bytes(int(bt))})"
+                if isinstance(bd, int) and isinstance(bt, int)
+                else ""
+            )
+            print(f"Checkpoint: {state_label} — {cp}{size_part}")
+        except (OSError, json.JSONDecodeError):
+            pass
     print(f"Journal: {journal}")
     for key, value in sorted(counts.items()):
         print(f"  {key}: {value}")
@@ -3780,6 +3967,58 @@ def _test_budget() -> None:
         _expect(code == 0, "resume after cap")
         _expect(os.stat(first).st_ino == first_ino, "resume rewrote the file already done")
         _expect(os.stat(second).st_ino != second_ino, "resume did not refresh the remaining file")
+
+        # Repeating the exact same --max-gb command advances chunk by chunk and fast-forwards
+        # past already-completed files without re-reading them, saving % checkpoints in job.json.
+        from unittest.mock import patch
+
+        folder3 = os.path.join(folder, "chunks")
+        state3 = os.path.join(folder, "state3")
+        os.makedirs(folder3)
+        c_paths = [os.path.join(folder3, f"c{i}.bin") for i in (1, 2, 3)]
+        for idx, cp in enumerate(c_paths, 1):
+            _write(cp, bytes([64 + idx]) * 1000)
+        chunk_settings = _quiet(target=folder3, state_dir=state3, interval_days=0, max_gb=1200 / (1024 ** 3))
+        real_retry = read_hashed_retry
+        reads: list[str] = []
+
+        def track_reads(target, *args, **kwargs):
+            reads.append(os.path.basename(target))
+            return real_retry(target, *args, **kwargs)
+
+        for expected_pct, expected_done, expected_file in (
+            (33.3, False, "c1.bin"),
+            (66.7, False, "c2.bin"),
+            (100.0, True, "c3.bin"),
+        ):
+            reads.clear()
+            with patch(__name__ + ".read_hashed_retry", side_effect=track_reads):
+                _expect(run_job(chunk_settings) == 0, f"chunk run for {expected_file}")
+            _expect(reads == [expected_file], f"expected fast-forward to {expected_file}, read {reads}")
+            saved_job = json.load(open(os.path.join(state3, "job.json"), "r", encoding="utf-8"))
+            _expect(saved_job.get("percent") == expected_pct, f"expected {expected_pct}%, got {saved_job}")
+            _expect(saved_job.get("finished") is expected_done, f"finished mismatch: {saved_job}")
+            _expect(f"({expected_pct:.1f}%)" in str(saved_job.get("checkpoint", "")), f"checkpoint stamp: {saved_job}")
+
+        # Pressing Q (UserQuit) mid-run also saves the exact % checkpoint to job.json.
+        folder4 = os.path.join(folder, "quit-cp")
+        state4 = os.path.join(folder, "state4")
+        os.makedirs(folder4)
+        _write(os.path.join(folder4, "q1.bin"), b"1" * 1000)
+        _write(os.path.join(folder4, "q2.bin"), b"2" * 1000)
+        calls = {"n": 0}
+
+        def quit_on_second(target, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise UserQuit("Stopped.")
+            return real_retry(target, *args, **kwargs)
+
+        with patch(__name__ + ".read_hashed_retry", side_effect=quit_on_second):
+            _expect(run_job(_quiet(target=folder4, state_dir=state4, interval_days=0)) == 4, "quit exit 4")
+        quit_job = json.load(open(os.path.join(state4, "job.json"), "r", encoding="utf-8"))
+        _expect(quit_job.get("percent") == 50.0 and quit_job.get("finished") is False, f"quit checkpoint: {quit_job}")
+        _expect("(50.0%)" in str(quit_job.get("checkpoint", "")), f"quit checkpoint text: {quit_job}")
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     print("  ok")
