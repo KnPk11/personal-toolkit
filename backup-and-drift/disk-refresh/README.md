@@ -59,6 +59,16 @@ An SSD or a USB stick has no magnetic signal to refresh. Rewriting it uses wear 
 py -3 diskrefresh.py refresh "D:\SSD" --media ssd --rewrite
 ```
 
+### Flash buffering and pacing
+
+Choose **3 (flash)** in the launcher or pass `--media flash`. Verify and refresh have no fixed pause between files by default. The 40 MiB/s limit covers reads and writes combined. Use `--sleep` for an explicit delay or enter `0` at the speed prompt to remove the cap.
+
+For a checked refresh of a file larger than 8 MiB, FileFresh fills a RAM buffer before switching to writes. It flushes the temporary copy once per batch and still verifies it before replacing the original. It checks for stop requests in 8 MiB steps. In-place rewrites use the original small chunks.
+
+The buffer adjusts per file to about one-sixteenth of available RAM, rounded down to an 8 MiB step, with a minimum of 8 MiB and a maximum of 1 GiB or the file size, whichever is smaller. For example, 8 GiB available gives a 512 MiB batch. If the RAM query fails, the limit is 64 MiB. If allocation fails, the app halves the request down to 8 MiB.
+
+During a batched copy, FileFresh measures consecutive 64 MiB write intervals. Once it has a baseline, two intervals below 45% of the recent median trigger a rest if data remains. The first rest defaults to 15 seconds. `--no-adapt` disables automatic rests and keeps batching enabled. A blocked device operation must return before the app can respond.
+
 ## Timestamps
 
 Creation time and modified time are put back after each file. That is the right default.

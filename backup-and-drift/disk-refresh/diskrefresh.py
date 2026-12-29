@@ -35,6 +35,8 @@ import uuid
 from datetime import datetime, timezone
 
 CHUNK = 8 * 1024 * 1024
+FLASH_MAX_BATCH = 1024 ** 3
+FLASH_WRITE_SAMPLE = 64 * 1024 * 1024
 SPACE_MARGIN = 64 * 1024 * 1024
 MTIME_SLOP_NS = 2_000_000_000  # FAT stores modified time in 2-second steps
 MIN_GUARD_BYTES = 32 * 1024 * 1024
@@ -68,7 +70,7 @@ PRESETS = {
     # cool is the pause added when a large transfer suddenly gets slow.
     "hdd": {"rewrite": True, "sleep": 0.0, "max_mbps": None, "cool": 8.0},
     "ssd": {"rewrite": False, "sleep": 0.0, "max_mbps": None, "cool": 5.0},
-    "flash": {"rewrite": False, "sleep": 0.25, "max_mbps": 40.0, "cool": 15.0},
+    "flash": {"rewrite": False, "sleep": 0.0, "max_mbps": 40.0, "cool": 15.0},
 }
 
 
@@ -804,14 +806,19 @@ class SpeedMeter:
 class DriveGuard:
     """Rest the drive when a large transfer is much slower than the recent pace."""
 
-    def __init__(self, cool: float, enabled: bool):
+    def __init__(self, cool: float, enabled: bool, *, sustained: bool = False):
         self.cool = cool
         self.enabled = enabled
         self.samples: list[float] = []
+        self.sustained = sustained
+        self.slow = False
+        self.rested = False
         self.penalty = 1
 
     def observe(self, nbytes: int, seconds: float) -> float:
-        if not self.enabled or self.cool <= 0 or seconds < 0.3 or nbytes <= 0:
+        if not self.enabled or self.cool <= 0 or seconds <= 0 or nbytes <= 0:
+            return 0.0
+        if not self.sustained and seconds < 0.3:
             return 0.0
         mbps = (nbytes / 1_000_000) / seconds
         if nbytes < MIN_GUARD_BYTES:
@@ -820,15 +827,21 @@ class DriveGuard:
                 return min(self.cool, 300.0)
             return 0.0
         self.samples.append(mbps)
+        del self.samples[:-12]
         if len(self.samples) < 4:
             return 0.0
-        baseline = median(self.samples[-12:-1])
+        baseline = median(self.samples[:-1])
         if baseline <= 0:
             return 0.0
         if mbps < baseline * 0.45:
+            if self.sustained and not self.slow:
+                self.slow = True
+                return 0.0
+            self.slow = False
             delay = min(self.cool * self.penalty, 300.0)
             self.penalty = min(self.penalty * 2, 8)
             return delay
+        self.slow = False
         self.penalty = 1
         return 0.0
 
@@ -1232,6 +1245,103 @@ def read_hashed(
     return hasher.hexdigest(), total
 
 
+def available_ram() -> int | None:
+    if os.name == "nt":
+        import ctypes
+
+        class MemoryStatus(ctypes.Structure):
+            # MEMORYSTATUSEX: two DWORDs followed by seven DWORDLONGs.
+            _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                        ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+                        ("unused", ctypes.c_uint64 * 5)]
+
+        status = MemoryStatus()
+        status.length = ctypes.sizeof(status)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status.available
+        return None
+    try:
+        return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, ValueError, OSError):
+        return None
+
+
+def flash_batch_limit() -> int:
+    available = available_ram()
+    if available is None or available <= 0:
+        return 64 * 1024 * 1024
+    # Leave room for other programs and the filesystem cache.
+    budget = min(FLASH_MAX_BATCH, available // 16)
+    return max(CHUNK, budget - budget % CHUNK)
+
+
+def flash_buffer(size: int) -> memoryview:
+    capacity = min(size, flash_batch_limit())
+    while True:
+        try:
+            return memoryview(bytearray(capacity))
+        except MemoryError:
+            if capacity <= CHUNK:
+                raise
+            capacity = max(CHUNK, capacity // 2)
+
+
+def copy_flash(src: str, dest, size: int, control: Control, throttle: Throttle,
+               guard: DriveGuard, on_bytes=None) -> tuple[str, int]:
+    """Fill one RAM buffer, then drain and sync it before reading the next batch."""
+    buf = flash_buffer(size)
+    hasher = hashlib.sha256()
+    total = sample_bytes = 0
+    write_seconds = 0.0
+    control.phase = "copy"
+    with io_open(src, "rb") as source:
+        while total < size:
+            length = min(len(buf), size - total)
+            filled = 0
+            while filled < length:
+                control.check_point()
+                n = source.readinto(buf[filled:min(filled + CHUNK, length)])
+                if not n:
+                    raise VerifyError("Source shortened during copy. Original left alone.")
+                hasher.update(buf[filled:filled + n])
+                filled += n
+                throttle.account(n)
+                if on_bytes:
+                    on_bytes(n)
+
+            for offset in range(0, length, CHUNK):
+                control.check_point()
+                start = time.monotonic()
+                block = buf[offset:min(offset + CHUNK, length)]
+                n = dest.write(block)
+                if n != len(block):
+                    raise OSError(f"Short write copying {src}")
+                total += n
+                sample_bytes += n
+                throttle.account(n)
+                if offset + n == length:
+                    dest.flush()
+                    os.fsync(dest.fileno())
+                write_seconds += time.monotonic() - start
+                if on_bytes:
+                    on_bytes(n)
+                if sample_bytes >= FLASH_WRITE_SAMPLE:
+                    delay = guard.observe(sample_bytes, write_seconds)
+                    if delay and total < size:
+                        guard.rested = True
+                        control.note(f"Flash writes slowed. Cooling down for {delay:g}s.")
+                        control.sleep_interruptible(delay)
+                        control.check_point()
+                        throttle.next_time = time.monotonic()
+                    sample_bytes = 0
+                    write_seconds = 0.0
+        if source.read(1):
+            raise VerifyError("Source grew during copy. Original left alone.")
+    if os.name != "nt":
+        _drop_posix_cache(dest.fileno())
+    return hasher.hexdigest(), total
+
+
 def copy_hashed(src: str, dest, control: Control, throttle: Throttle, on_bytes=None) -> tuple[str, int]:
     hasher = hashlib.sha256()
     total = 0
@@ -1382,6 +1492,7 @@ def safe_refresh(
     preserve: bool = True,
     ignore_acl_errors: bool = False,
     stable_ids: bool | None = None,
+    flash_guard: DriveGuard | None = None,
 ) -> str:
     """Copy aside, check it, then replace. The original stays until the copy matches.
 
@@ -1403,7 +1514,10 @@ def safe_refresh(
             try:
                 with io_open(tmp, "xb") as dest:
                     opened = os.fstat(dest.fileno())
-                    digest, size = copy_hashed(path, dest, control, throttle, on_bytes=on_bytes)
+                    if flash_guard is not None and meta.size > CHUNK:
+                        digest, size = copy_flash(path, dest, meta.size, control, throttle, flash_guard, on_bytes)
+                    else:
+                        digest, size = copy_hashed(path, dest, control, throttle, on_bytes=on_bytes)
                     if not stable_ids:
                         opened = os.fstat(dest.fileno())
             finally:
@@ -2010,6 +2124,8 @@ def preflight_and_maybe_stop(
         else:
             interval = f"rewrite files not refreshed in the last {settings.interval_days:g} days"
         log.line(f"Interval:   {interval}", console=True)
+        if settings.media == "flash" and not settings.in_place:
+            log.line(f"RAM buffer: up to {human_bytes(flash_batch_limit())} now, adjusted per file", console=True)
     times = "put creation and modified times back" if settings.preserve_times else "leave timestamps as the copy updates them"
     log.line(f"Times:      {times}", console=True)
     speed = [f"cap {max_mbps:g} MB/s" if max_mbps else "uncapped"]
@@ -2437,7 +2553,7 @@ def run_files(
             totals["other"] += 1
 
         delay = 0.0
-        if clock["io"] and outcome in ("rewritten", "fresh", "verified", "error"):
+        if clock["io"] and not clock.get("rested") and outcome in ("rewritten", "fresh", "verified", "error"):
             delay = guard.observe(item.size, max(float(clock["seconds"]), 0.001))
         if delay:
             log.line(
@@ -2698,8 +2814,12 @@ def process_one(
                 detail = "in-place"
             else:
                 stable_ids = stable_file_ids(path)
-                if not stable_ids:
-                    clock["passes"] = 5
+                clock["passes"] = 5 if not stable_ids else (3 if settings.quick else 4)
+                flash_guard = None
+                if settings.media == "flash" and meta.size > CHUNK:
+                    # The batched copy reports the read and write phases separately.
+                    clock["passes"] += 1
+                    flash_guard = DriveGuard(effective_speeds(settings)[2], settings.adapt, sustained=True)
                 safe_refresh(
                     path,
                     meta,
@@ -2711,7 +2831,9 @@ def process_one(
                     preserve=preserve,
                     ignore_acl_errors=settings.ignore_acl_errors,
                     stable_ids=stable_ids,
+                    flash_guard=flash_guard,
                 )
+                clock["rested"] = bool(flash_guard and flash_guard.rested)
                 detail = "safe"
         except VerifyError as exc:
             log.error(f"{rel}  {exc}")
@@ -3069,6 +3191,7 @@ def self_test() -> int:
     try:
         _test_pure()
         _test_pause()
+        _test_flash_copy()
         _test_roundtrip()
         _test_bitrot_and_changed()
         _test_hands_off()
@@ -3213,6 +3336,74 @@ def _test_pause() -> None:
         _expect(not control.paused, "pause cleared")
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+    print("  ok")
+
+
+def _test_flash_copy() -> None:
+    from pathlib import Path
+    from unittest.mock import patch
+
+    print("  flash buffering, pacing, cancellation and verified replacement")
+    for mode in ("verify", "refresh"):
+        settings = Settings(target=".", media="flash", mode=mode)
+        _expect(effective_speeds(settings)[0] == 0, "no forced flash delay")
+        settings.sleep = 0.5
+        _expect(effective_speeds(settings)[0] == 0.5, "explicit flash delay")
+    for ram, limit in ((None, 64 << 20), (1, CHUNK), (4 << 30, 256 << 20), (64 << 30, 1 << 30)):
+        with patch(__name__ + ".available_ram", return_value=ram):
+            _expect(flash_batch_limit() == limit, "RAM budget")
+    with patch(__name__ + ".flash_batch_limit", return_value=2 * CHUNK), \
+            patch(__name__ + ".bytearray", create=True, side_effect=[MemoryError(), bytearray(CHUNK)]):
+        _expect(len(flash_buffer(2 * CHUNK)) == CHUNK, "retry allocation at half size")
+
+    guard = DriveGuard(15, True, sustained=True)
+    times = [0.2, 0.2, 0.2, 2, 0.2, 2, 2]
+    _expect([guard.observe(FLASH_WRITE_SAMPLE, t) for t in times] == [0] * 6 + [15],
+            "only consecutive slow windows trigger a rest")
+
+    unit = 64 * 1024
+    with tempfile.TemporaryDirectory(prefix="filefresh-flash-") as base, \
+            patch(__name__ + ".CHUNK", unit), \
+            patch(__name__ + ".flash_batch_limit", return_value=3 * unit), \
+            patch(__name__ + ".FLASH_WRITE_SAMPLE", unit):
+        path = Path(base) / "archive.bin"
+        payload = b"".join(bytes([i]) * unit for i in range(7)) + b"tail"
+        path.write_bytes(payload)
+        control = Control(None, False)
+        control.note = lambda msg: None
+        throttle = Throttle(None)
+        progress = []
+        with tempfile.TemporaryFile() as out, patch.object(os, "fsync", wraps=os.fsync) as sync, \
+                patch.object(guard, "observe", side_effect=[0, 15, 0, 0, 0, 0, 0]), \
+                patch.object(control, "sleep_interruptible") as rest:
+            digest, count = copy_flash(str(path), out, len(payload), control, throttle, guard, progress.append)
+            rest.assert_called_once_with(15)
+            _expect(sync.call_count == 3, "one flush per batch including short tail")
+            out.seek(0)
+            _expect(out.read() == payload and count == len(payload), "batched bytes")
+            _expect(sum(progress) == 2 * count, "both directions counted")
+            _expect(digest == hashlib.sha256(payload).hexdigest(), "batched hash")
+
+        with patch.object(control, "check_point", side_effect=[None] * 4 + [UserQuit("stop")]):
+            try:
+                safe_refresh(str(path), capture_meta(str(path)), control, throttle, digest, False, flash_guard=guard)
+                raise AssertionError("copy should stop during write")
+            except UserQuit:
+                pass
+        _expect(path.read_bytes() == payload, "cancel preserves original")
+        with tempfile.TemporaryFile() as out, patch.object(out, "write", return_value=1):
+            try:
+                copy_flash(str(path), out, len(payload), control, throttle, guard)
+                raise AssertionError("short write accepted")
+            except OSError as exc:
+                _expect("Short write" in str(exc), "short write detected")
+
+        settings = _quiet(target=str(path), media="flash", rewrite=True, max_mbps=0,
+                          state_dir=str(Path(base) / "state"))
+        with patch(__name__ + ".copy_flash", wraps=copy_flash) as copy:
+            _expect(run_job(settings) == 0, "flash refresh")
+            copy.assert_called_once()
+        _expect(path.read_bytes() == payload, "verified flash copy")
     print("  ok")
 
 
