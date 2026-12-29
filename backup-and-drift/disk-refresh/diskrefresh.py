@@ -250,7 +250,7 @@ def job_id_for(path: str) -> str:
 
 
 def default_state_root() -> str:
-    return os.path.join(os.path.expanduser("~"), ".diskrefresh", "jobs")
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), ".diskrefresh", "jobs")
 
 
 def strip_win(path: str) -> str:
@@ -1727,7 +1727,7 @@ def run_job(settings: Settings) -> int:
             log.warn(
                 "The log folder is on the same disk as the files. "
                 "That adds extra writes to the disk you are refreshing. "
-                "The default log folder is in your user profile. Pass --state-dir to put it somewhere else."
+                "The default log folder is .diskrefresh/jobs next to this script. Pass --state-dir to put it somewhere else."
             )
 
         campaign = begin_campaign(settings, root, state_dir, log)
@@ -2639,7 +2639,11 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--max-files", type=int, default=None, help="Stop after this many files")
         command.add_argument("--exclude", action="append", default=[], help="Skip names that match this pattern. Repeatable.")
         command.add_argument("--start-at", default=None, help="Skip files that sort before this relative path")
-        command.add_argument("--state-dir", default=None, help="Where to keep the journal and log. Default: your user profile")
+        command.add_argument(
+            "--state-dir",
+            default=None,
+            help="Where to keep the journal and log. Default: .diskrefresh/jobs next to this script",
+        )
         command.add_argument("--pause-file", default=None, help="File to create when you want the run to pause")
         command.add_argument("--yes", "-y", action="store_true", help="Start without asking")
         command.add_argument("--dry-run", action="store_true", help="Show the plan only")
@@ -2963,6 +2967,11 @@ def _test_pure() -> None:
     _expect(format_bar(50.0, 10) == "[#####-----]", "progress bar 50%")
     fitted = fit_console_width("abc漢字def", 6)
     _expect(fitted == "abc漢 ", f"wide char display truncation: {fitted!r}")
+    _expect(
+        os.path.normcase(default_state_root())
+        == os.path.normcase(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".diskrefresh", "jobs")),
+        "default state root is nested in app folder",
+    )
 
     class Fake:
         st_size = 2_000_000

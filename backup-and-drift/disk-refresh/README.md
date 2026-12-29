@@ -4,7 +4,7 @@ Reads every file in one folder and checks it. On a hard disk it can also write t
 
 This is a file-level stand-in for a tool like DiskFresh. It does not rewrite unused space, the file table, or sectors that no longer hold a file. It refreshes the bytes of the files you point it at.
 
-Copy this whole folder to the Windows PC. Keep it on the internal disk, not on the drive you are refreshing. The log and the hash journal go in your user profile (`C:\Users\<you>\.diskrefresh\`), so a stall on the old drive does not take the record with it.
+Copy this whole folder to the Windows PC. Keep it on the internal disk, not on the drive you are refreshing. The log and the hash journal go in a gitignored `.diskrefresh\jobs\` folder inside this app directory, so a stall on the old drive does not take the record with it.
 
 ## Before the real disk
 
@@ -169,7 +169,7 @@ Bit rot that is already in a file is reported, not repaired. Rewriting would onl
 ## Where the record is
 
 ```
-C:\Users\<you>\.diskrefresh\jobs\<id>\
+<disk-refresh>\.diskrefresh\jobs\<id>\
   journal.jsonl    one line per file, including the SHA-256
   session.log
   summary.txt
