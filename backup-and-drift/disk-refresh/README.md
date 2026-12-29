@@ -152,7 +152,7 @@ For a normal hard-disk refresh, each file is handled like this:
 1. The file is read and hashed. If a previous hash says the bytes have rotted, it stops for that file and does not write.
 2. A temporary file with a random name ending in `.diskrefresh.tmp` is created exclusively in the same folder, flushed to disk and read back. The app requests cache bypass where supported. A mismatch stops replacement. A matching read cannot guarantee the physical condition of the media.
 3. Before each replacement attempt, including retries, the app checks the original and temporary file again. Windows `ReplaceFile` (or a rename on other systems) installs the copy and keeps the original as `filename.diskrefresh.bak`.
-4. By default the app reads the installed copy back and checks its hash. It restores metadata and checks both file identities before removing the backup. Filesystems that change file IDs on rename may trigger a safety stop.
+4. By default the app reads the installed copy back and checks its hash. On NTFS/ReFS (and POSIX) it verifies persistent file IDs across the swap before removing the backup; on FAT32 and exFAT (where Windows file IDs change on rename or report `0`), it validates size and timestamps and always forces a full uncached SHA-256 readback before removing the backup.
 
 If final verification fails, the job stops and leaves both versions in place. **The normal filename may hold damaged data or a newer save.** The original should be beside it under `filename.diskrefresh.bak`. Check both before using either. There is no automatic rollback after a failed readback.
 

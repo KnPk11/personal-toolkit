@@ -55,6 +55,8 @@ ATTR_ENCRYPTED = 0x4000
 ATTR_RECALL = 0x00400000
 ATTR_NORMAL = 0x80
 REPLACEFILE_IGNORE_ACL_ERRORS = 0x4
+FILE_SUPPORTS_OPEN_BY_FILE_ID = 0x01000000
+FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 WIN_ERROR_SHARING_VIOLATION = 32
 FILETIME_EPOCH = 116444736000000000
 
@@ -353,7 +355,13 @@ def same_device(path_a: str, path_b: str) -> bool:
 
     a = dev(path_a)
     b = dev(path_b)
-    return bool(a) and a == b
+    if a and b:
+        return a == b
+    if os.name == "nt":
+        da = os.path.splitdrive(os.path.abspath(strip_win(path_a)))[0].casefold()
+        db = os.path.splitdrive(os.path.abspath(strip_win(path_b)))[0].casefold()
+        return bool(da) and da == db
+    return False
 
 
 def flags_of(st) -> tuple[bool, bool, bool, int]:
@@ -911,6 +919,17 @@ def win32():
     kernel32.VirtualAlloc.restype = ctypes.c_void_p
     kernel32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
     kernel32.VirtualFree.restype = wintypes.BOOL
+    kernel32.GetVolumeInformationByHandleW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+    ]
+    kernel32.GetVolumeInformationByHandleW.restype = wintypes.BOOL
 
     _WIN = {
         "ctypes": ctypes,
@@ -1290,10 +1309,55 @@ def check_pre_swap(path: str, meta: Meta, tmp: str, prepared: Meta, bak: str) ->
     check_source(path, meta)
 
 
-def created_file_meta(path: str, opened: os.stat_result) -> Meta:
+def stable_file_ids(path: str) -> bool:
+    """True when the filesystem keeps persistent file IDs across renames (NTFS/ReFS/POSIX).
+
+    Returns False only when Windows GetVolumeInformationByHandleW explicitly reports that
+    FILE_SUPPORTS_OPEN_BY_FILE_ID is absent (e.g. FAT32 and exFAT, where FileIndex is derived
+    from directory-entry offsets or reported as 0). Defaults to True (strict) on any query error.
+    """
+    if os.name != "nt":
+        try:
+            return bool(io_lstat(path).st_ino)
+        except OSError:
+            return True
+    api = win32()
+    kernel32 = api["kernel32"]
+    ctypes = api["ctypes"]
+    wintypes = api["wintypes"]
+    target = path if io_exists(path) else (os.path.dirname(path) or path)
+    handle = kernel32.CreateFileW(
+        fs_path(target),
+        0,
+        0x7,
+        None,
+        3,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        None,
+    )
+    if handle == api["INVALID_HANDLE"]:
+        return True
+    try:
+        fs_flags = wintypes.DWORD(0)
+        ok = kernel32.GetVolumeInformationByHandleW(
+            handle, None, 0, None, None, ctypes.byref(fs_flags), None, 0
+        )
+        if not ok:
+            return True
+        return bool(fs_flags.value & FILE_SUPPORTS_OPEN_BY_FILE_ID)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def created_file_meta(path: str, opened: os.stat_result, stable_ids: bool = True) -> Meta:
     # Windows finalizes write times on close. Match the closed file to the open handle.
     meta = capture_meta(path)
-    if not opened.st_ino or meta.identity != (opened.st_dev, opened.st_ino) or meta.nlink != 1:
+    if meta.nlink != 1:
+        raise CriticalError(f"Cannot confirm ownership. Inspect {path}.")
+    if stable_ids:
+        if not opened.st_ino or meta.identity != (opened.st_dev, opened.st_ino):
+            raise CriticalError(f"Cannot confirm ownership. Inspect {path}.")
+    elif meta.identity != (opened.st_dev, opened.st_ino) or meta.size != int(opened.st_size):
         raise CriticalError(f"Cannot confirm ownership. Inspect {path}.")
     return meta
 
@@ -1339,6 +1403,7 @@ def safe_refresh(
     for candidate in (path + TMP_SUFFIX, bak, path + BAD_SUFFIX):
         if os.path.lexists(fs_path(candidate)):
             raise VerifyError(f"Recovery path occupied: {candidate}. Inspect it first.")
+    stable_ids = stable_file_ids(path)
     cleanup = None
     swapped = False
     try:
@@ -1348,10 +1413,17 @@ def safe_refresh(
             try:
                 with io_open(tmp, "xb") as dest:
                     opened = os.fstat(dest.fileno())
-                    digest, size = copy_hashed(path, dest, control, throttle, on_bytes=on_bytes)
+                    try:
+                        digest, size = copy_hashed(path, dest, control, throttle, on_bytes=on_bytes)
+                    finally:
+                        try:
+                            dest.flush()
+                            opened = os.fstat(dest.fileno())
+                        except OSError:
+                            pass
             finally:
                 if opened is not None:
-                    cleanup = created_file_meta(tmp, opened)
+                    cleanup = created_file_meta(tmp, opened, stable_ids=stable_ids)
             if size != meta.size or (expected is not None and digest != expected):
                 raise VerifyError("Source changed during copy. Original left alone.")
             if fault == "corrupt-temp":
@@ -1387,13 +1459,35 @@ def safe_refresh(
             flip_first_byte(path)
         with guard_source(path):
             installed = capture_meta(path)
-            check_source(bak, meta)
-            if installed.identity != prepared.identity or installed.size != prepared.size or installed.nlink != 1:
-                raise CriticalError(f"File changed during replacement. Inspect {path} and {bak}.")
+            if stable_ids:
+                bak_expected = meta
+                check_source(bak, bak_expected)
+                if installed.identity != prepared.identity or installed.size != prepared.size or installed.nlink != 1:
+                    raise CriticalError(f"File changed during replacement. Inspect {path} and {bak}.")
+            else:
+                # FAT32 and exFAT derive file IDs from directory-entry offsets (or report 0),
+                # so renaming changes st_ino. Validate size/mtime/device on both names and
+                # require a full uncached SHA-256 readback below (even under --quick).
+                bak_expected = capture_meta(bak)
+                if (
+                    bak_expected.identity[0] != meta.identity[0]
+                    or bak_expected.size != meta.size
+                    or bak_expected.mtime_ns != meta.mtime_ns
+                    or bak_expected.nlink != meta.nlink
+                    or not stat.S_ISREG(bak_expected.mode)
+                ):
+                    raise CriticalError(f"Backup changed during replacement. Inspect {path} and {bak}.")
+                if (
+                    installed.identity[0] != prepared.identity[0]
+                    or installed.size != prepared.size
+                    or installed.nlink != 1
+                    or not stat.S_ISREG(installed.mode)
+                ):
+                    raise CriticalError(f"File changed during replacement. Inspect {path} and {bak}.")
             # On NTFS, ReplaceFileW merges named streams (such as :Zone.Identifier) onto the
             # replacement file, which updates LastWriteTime. Whenever mtime differs across the
-            # swap, force a full uncached SHA-256 readback even if --quick was requested.
-            if not quick or installed.mtime_ns != prepared.mtime_ns:
+            # swap—or on filesystems without persistent file IDs—force an uncached SHA-256 readback.
+            if not quick or not stable_ids or installed.mtime_ns != prepared.mtime_ns:
                 final = read_hashed(path, control, throttle, on_bytes=on_bytes, bypass_cache=True)
                 if final != (digest, size):
                     raise CriticalError(f"Final verification failed. Keep and inspect both {path} and {bak}.")
@@ -1401,7 +1495,7 @@ def safe_refresh(
             restore_meta(path, meta, times=preserve)
             if preserve:
                 installed = dataclasses.replace(installed, mtime_ns=meta.mtime_ns)
-            remove_with_retry(bak, meta, live=(path, installed))
+            remove_with_retry(bak, bak_expected, live=(path, installed))
         return digest
     except (OSError, VerifyError) as exc:
         if swapped or control.phase == "replace":
@@ -1648,17 +1742,25 @@ def scan(root: str, settings: Settings, log: Logger) -> tuple[list[Planned], lis
 
 def probe_writable(directory: str) -> str | None:
     probe = os.path.join(directory, uuid.uuid4().hex + WRITE_PROBE)
+    stable_ids = stable_file_ids(directory)
     try:
         opened = None
         try:
             with io_open(probe, "xb") as handle:
                 opened = os.fstat(handle.fileno())
-                handle.write(b"ok")
-                handle.flush()
-                os.fsync(handle.fileno())
+                try:
+                    handle.write(b"ok")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                finally:
+                    try:
+                        handle.flush()
+                        opened = os.fstat(handle.fileno())
+                    except OSError:
+                        pass
         finally:
             if opened is not None:
-                remove_with_retry(probe, created_file_meta(probe, opened))
+                remove_with_retry(probe, created_file_meta(probe, opened, stable_ids=stable_ids))
     except (OSError, VerifyError, CriticalError) as exc:
         return str(exc)
     return None
@@ -3702,6 +3804,71 @@ def _test_safety() -> None:
                     with open(ads_stream, "rb") as stream_fh:
                         _expect(b"ZoneId=3" in stream_fh.read(), "ADS stream preserved across ReplaceFileW")
                     _expect(abs(ads_file.stat().st_mtime_ns - ads_stamp) <= MTIME_SLOP_NS, "ADS host mtime restored")
+            _expect(stable_file_ids(str(folder)) is True, "NTFS volume reports persistent file IDs")
+
+        # FAT32/exFAT compatibility:
+        # 1) File IDs changing on rename (fastfat.sys / exfat.sys directory-entry offset FileIndex).
+        fat_file = folder / "fat-photo.bin"
+        fat_file.write_bytes(b"fat32-camera-bytes")
+        fat_stamp = _set_past(str(fat_file))
+
+        def fat_rename_swap(dest, src, backup, **kwargs):
+            real_replace(dest, src, backup, **kwargs)
+            # Simulate FAT32/exFAT allocating fresh directory-entry offsets (new st_ino) on rename.
+            for renamed in (dest, backup):
+                st_cur = os.stat(renamed)
+                data_cur = Path(renamed).read_bytes()
+                rebuilt = renamed + ".reino"
+                Path(rebuilt).write_bytes(data_cur)
+                os.utime(rebuilt, ns=(st_cur.st_atime_ns, st_cur.st_mtime_ns))
+                os.remove(renamed)
+                os.replace(rebuilt, renamed)
+
+        with patch(__name__ + ".stable_file_ids", return_value=False), \
+                patch(__name__ + ".replace_with_backup", side_effect=fat_rename_swap):
+            code = run_job(
+                dataclasses.replace(
+                    settings,
+                    target=str(fat_file),
+                    quick=True,
+                    interval_days=0,
+                )
+            )
+            _expect(code == 0, f"FAT32 rename-ID refresh failed: {code}")
+        _expect(fat_file.read_bytes() == b"fat32-camera-bytes", "FAT32 bytes preserved")
+        _expect(not Path(str(fat_file) + BAK_SUFFIX).exists(), "FAT32 backup removed after SHA-256 verify")
+        _expect(abs(fat_file.stat().st_mtime_ns - fat_stamp) <= MTIME_SLOP_NS, "FAT32 mtime restored")
+
+        # 2) st_ino == 0 and st_dev == 0 (CPython 3.12+ Windows FAT32/exFAT stat behavior).
+        real_fstat = os.fstat
+
+        def zero_id_stat(st):
+            vals = list(st)
+            vals[stat.ST_INO] = 0
+            vals[stat.ST_DEV] = 0
+            return os.stat_result(vals, {
+                "st_mtime_ns": st.st_mtime_ns,
+                "st_atime_ns": st.st_atime_ns,
+                "st_ctime_ns": st.st_ctime_ns,
+                "st_file_attributes": getattr(st, "st_file_attributes", 0),
+                "st_birthtime_ns": getattr(st, "st_birthtime_ns", st.st_ctime_ns),
+            })
+
+        with patch(__name__ + ".stable_file_ids", return_value=False), \
+                patch(__name__ + ".io_lstat", side_effect=lambda p: zero_id_stat(real_lstat(p))), \
+                patch.object(os, "fstat", side_effect=lambda fd: zero_id_stat(real_fstat(fd))):
+            _expect(probe_writable(str(folder)) is None, "zero-inode probe_writable succeeds")
+            _expect(not any(folder.glob("*" + WRITE_PROBE)), "zero-inode probe_writable leaves no write-test")
+            code = run_job(
+                dataclasses.replace(
+                    settings,
+                    target=str(fat_file),
+                    interval_days=0,
+                )
+            )
+            _expect(code == 0, f"zero-inode FAT32 refresh failed: {code}")
+        _expect(fat_file.read_bytes() == b"fat32-camera-bytes", "zero-inode FAT32 bytes preserved")
+        _expect(not Path(str(fat_file) + BAK_SUFFIX).exists(), "zero-inode FAT32 backup cleaned up")
     print("  ok")
 
 
