@@ -171,7 +171,7 @@ def ns_to_iso(ns: int) -> str:
 
 def parse_iso(value: str) -> datetime:
     if value.endswith("Z"):
-        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        value = value[:-1] + "+00:00"
     dt = datetime.fromisoformat(value)
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
@@ -307,10 +307,13 @@ def is_win_sharing_violation(exc: BaseException) -> bool:
     )
 
 
-def remove_with_retry(path: str) -> None:
+def remove_with_retry(path: str, expected: Meta, *, live: tuple[str, Meta] | None = None) -> None:
     delays = (0.05, 0.1, 0.25, 0.5)
     for attempt in range(len(delays) + 1):
         try:
+            if live is not None:
+                check_source(*live)
+            check_source(path, expected)
             io_remove(path)
             return
         except OSError as exc:
@@ -326,14 +329,6 @@ def io_replace(src: str, dst: str) -> None:
 
 def io_exists(path: str) -> bool:
     return os.path.exists(fs_path(path))
-
-
-def silent_remove(path: str) -> None:
-    try:
-        if io_exists(path):
-            io_remove(path)
-    except OSError:
-        pass
 
 
 def rel_of(root: str, path: str) -> str:
@@ -980,8 +975,10 @@ def replace_windows(dest: str, src: str, backup: str, ignore_acl_errors: bool = 
     if not ok:
         err = api["ctypes"].get_last_error()
         hint = ""
-        if not ignore_acl_errors and err in (5, 1175, 1176, 1177, 1307, 1314):
-            hint = " (if legacy NTFS ACLs from another PC block merging, run as Administrator or pass --ignore-acl-errors)"
+        if err in (1175, 1176, 1177):
+            hint = f" (inspect {dest}, {src} and {backup} before retrying)"
+        elif not ignore_acl_errors and err in (5, 1307, 1314):
+            hint = " (check permissions first. --ignore-acl-errors can discard original permissions)"
         exc = OSError(err, f"Could not replace the file ({err}){hint}")
         exc.winerror = err
         raise exc
@@ -1273,19 +1270,6 @@ def replace_with_backup(dest: str, src: str, backup: str, ignore_acl_errors: boo
     fsync_dir(dest)
 
 
-def restore_backup(dest: str, backup: str, ignore_acl_errors: bool = False) -> None:
-    bad = dest + BAD_SUFFIX
-    if os.path.lexists(fs_path(bad)):
-        raise CriticalError(f"Recovery path occupied: {bad}. Inspect both files.")
-    if os.name == "nt":
-        replace_windows(dest, backup, bad, ignore_acl_errors=ignore_acl_errors)
-    else:
-        if io_exists(dest):
-            io_replace(dest, bad)
-        io_replace(backup, dest)
-        fsync_dir(dest)
-
-
 def check_source(path: str, meta: Meta) -> None:
     current = io_lstat(path)
     if ((current.st_dev, current.st_ino) != meta.identity
@@ -1294,14 +1278,24 @@ def check_source(path: str, meta: Meta) -> None:
         raise VerifyError(f"Source changed during processing: {path}")
 
 
-def source_untouched_pre_swap(path: str, tmp: str, bak: str, meta: Meta) -> bool:
-    if os.path.lexists(fs_path(bak)) or not os.path.lexists(fs_path(tmp)):
-        return False
+def check_pre_swap(path: str, meta: Meta, tmp: str, prepared: Meta, bak: str) -> None:
+    # Only a definite "missing" is safe. lexists also hides permission and I/O errors.
     try:
-        check_source(path, meta)
-    except (OSError, VerifyError):
-        return False
-    return True
+        io_lstat(bak)
+    except FileNotFoundError:
+        pass
+    else:
+        raise VerifyError(f"Backup path occupied: {bak}")
+    check_source(tmp, prepared)
+    check_source(path, meta)
+
+
+def created_file_meta(path: str, opened: os.stat_result) -> Meta:
+    # Windows finalizes write times on close. Match the closed file to the open handle.
+    meta = capture_meta(path)
+    if not opened.st_ino or meta.identity != (opened.st_dev, opened.st_ino) or meta.nlink != 1:
+        raise CriticalError(f"Cannot confirm ownership. Inspect {path}.")
+    return meta
 
 
 @contextmanager
@@ -1340,112 +1334,86 @@ def safe_refresh(
 
     fault is only for the self-test. It is not a command-line option.
     """
-    tmp = path + TMP_SUFFIX
+    tmp = os.path.join(os.path.dirname(path), uuid.uuid4().hex + TMP_SUFFIX)
     bak = path + BAK_SUFFIX
-    for candidate in (tmp, bak, path + BAD_SUFFIX):
+    for candidate in (path + TMP_SUFFIX, bak, path + BAD_SUFFIX):
         if os.path.lexists(fs_path(candidate)):
             raise VerifyError(f"Recovery path occupied: {candidate}. Inspect it first.")
-    owned = False
+    cleanup = None
     swapped = False
     try:
         with guard_source(path):
             check_source(path, meta)
-            with io_open(tmp, "xb") as dest:
-                owned = True
-                digest, size = copy_hashed(path, dest, control, throttle, on_bytes=on_bytes)
+            opened = None
+            try:
+                with io_open(tmp, "xb") as dest:
+                    opened = os.fstat(dest.fileno())
+                    digest, size = copy_hashed(path, dest, control, throttle, on_bytes=on_bytes)
+            finally:
+                if opened is not None:
+                    cleanup = created_file_meta(tmp, opened)
             if size != meta.size or (expected is not None and digest != expected):
                 raise VerifyError("Source changed during copy. Original left alone.")
             if fault == "corrupt-temp":
                 flip_first_byte(tmp)
             readback = read_hashed(tmp, control, throttle, on_bytes=on_bytes, bypass_cache=True)
             if readback != (digest, size):
-                raise VerifyError("Temporary copy failed verification. Original left alone.")
-            prepared = capture_meta(tmp)
-            if os.path.lexists(fs_path(bak)):
-                raise VerifyError(f"Backup path occupied: {bak}")
-            check_source(path, meta)
+                cleanup = None
+                raise CriticalError(f"Temporary copy failed verification. Inspect {tmp}. Original left alone.")
+            prepared = cleanup
+            check_pre_swap(path, meta, tmp, prepared, bak)
             control.phase = "replace"
             clear_readonly(path, meta)
+            # Once a swap is attempted, preserve both names unless we can
+            # demonstrate that the original and our copy are still in place.
+            cleanup = None
             delays = (0.05, 0.1, 0.25, 0.5)
-            last_exc: OSError | None = None
             for attempt in range(len(delays) + 1):
+                check_pre_swap(path, meta, tmp, prepared, bak)
                 try:
                     replace_with_backup(path, tmp, bak, ignore_acl_errors=ignore_acl_errors)
                     swapped = True
-                    owned = False
-                    last_exc = None
                     break
                 except OSError as exc:
-                    last_exc = exc
-                    if (
-                        attempt < len(delays)
-                        and is_win_sharing_violation(exc)
-                        and source_untouched_pre_swap(path, tmp, bak, meta)
-                    ):
+                    check_pre_swap(path, meta, tmp, prepared, bak)
+                    if is_win_sharing_violation(exc) and attempt < len(delays):
                         time.sleep(delays[attempt])
                         continue
-                    break
-            if last_exc is not None:
-                if source_untouched_pre_swap(path, tmp, bak, meta):
-                    try:
-                        restore_meta(path, meta, times=False)
-                    except OSError as meta_exc:
-                        owned = False
-                        raise CriticalError(
-                            f"Replacement failed and attributes could not be restored for {path}. "
-                            f"Inspect {tmp}: {meta_exc}"
-                        ) from last_exc
+                    restore_meta(path, meta, times=False)
+                    cleanup = prepared
                     control.phase = "idle"
-                    raise VerifyError(f"Could not replace {path} (original untouched): {last_exc}") from last_exc
-                # An interrupted or partial rename can leave the original under the backup name.
-                owned = False
-                if io_exists(path):
-                    try:
-                        check_source(path, meta)
-                        restore_meta(path, meta, times=False)
-                    except (OSError, VerifyError):
-                        pass
-                raise CriticalError(f"Replacement failed for {path}. Inspect {tmp} and {bak}: {last_exc}") from last_exc
+                    raise VerifyError(f"Could not replace {path} (original untouched): {exc}") from exc
         if not quick and fault == "corrupt-final":
             flip_first_byte(path)
-        need_rollback = False
         with guard_source(path):
             installed = capture_meta(path)
-            if fault != "corrupt-final" and installed.size != prepared.size:
+            check_source(bak, meta)
+            if installed.identity != prepared.identity or installed.size != prepared.size or installed.nlink != 1:
                 raise CriticalError(f"File changed during replacement. Inspect {path} and {bak}.")
             # On NTFS, ReplaceFileW merges named streams (such as :Zone.Identifier) onto the
             # replacement file, which updates LastWriteTime. Whenever mtime differs across the
             # swap, force a full uncached SHA-256 readback even if --quick was requested.
-            need_verify = not quick or (
-                fault != "corrupt-final" and installed.mtime_ns != prepared.mtime_ns
-            )
-            final = (digest, size)
-            if need_verify:
+            if not quick or installed.mtime_ns != prepared.mtime_ns:
                 final = read_hashed(path, control, throttle, on_bytes=on_bytes, bypass_cache=True)
+                if final != (digest, size):
+                    raise CriticalError(f"Final verification failed. Keep and inspect both {path} and {bak}.")
             check_source(path, installed)
-            if final != (digest, size):
-                need_rollback = True
-            else:
-                restore_meta(path, meta, times=preserve)
-                remove_with_retry(bak)
-        if need_rollback:
-            restore_backup(path, bak, ignore_acl_errors=ignore_acl_errors)
-            with guard_source(path):
-                restored = read_hashed(path, control, throttle, bypass_cache=True)
-                if restored != (digest, size):
-                    raise CriticalError(f"Rollback unconfirmed. Inspect {path} and {path + BAD_SUFFIX}.")
-                restore_meta(path, meta, times=preserve)
-            remove_with_retry(path + BAD_SUFFIX)
-            raise CriticalError(f"Final verification failed. Restored original for {path}. Stopping.")
+            restore_meta(path, meta, times=preserve)
+            if preserve:
+                installed = dataclasses.replace(installed, mtime_ns=meta.mtime_ns)
+            remove_with_retry(bak, meta, live=(path, installed))
         return digest
     except (OSError, VerifyError) as exc:
         if swapped or control.phase == "replace":
-            raise CriticalError(f"Stopping after replacement error for {path}. Inspect recovery files: {exc}") from exc
+            raise CriticalError(f"Replacement stopped. Inspect {path}, {tmp} and {bak}. {exc}") from exc
         raise
     finally:
-        if owned:
-            silent_remove(tmp)
         control.phase = "idle"
+        if cleanup is not None:
+            try:
+                remove_with_retry(tmp, cleanup)
+            except (OSError, VerifyError) as exc:
+                raise CriticalError(f"Temporary file cleanup stopped. Inspect {tmp}. {exc}") from exc
 
 
 def inplace_refresh(
@@ -1681,15 +1649,17 @@ def scan(root: str, settings: Settings, log: Logger) -> tuple[list[Planned], lis
 def probe_writable(directory: str) -> str | None:
     probe = os.path.join(directory, uuid.uuid4().hex + WRITE_PROBE)
     try:
-        handle = io_open(probe, "xb")
+        opened = None
         try:
-            with handle:
+            with io_open(probe, "xb") as handle:
+                opened = os.fstat(handle.fileno())
                 handle.write(b"ok")
                 handle.flush()
                 os.fsync(handle.fileno())
         finally:
-            remove_with_retry(probe)
-    except OSError as exc:
+            if opened is not None:
+                remove_with_retry(probe, created_file_meta(probe, opened))
+    except (OSError, VerifyError, CriticalError) as exc:
         return str(exc)
     return None
 
@@ -2757,7 +2727,7 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--force", action="store_true", help="Rewrite even if the file was refreshed recently")
             command.add_argument("--new-run", action="store_true", help="Do not resume an interrupted run")
             command.add_argument("--accept-bitrot", action="store_true", help="Record changed bytes that still have the old timestamp, and do not rewrite them")
-            command.add_argument("--quick", action="store_true", help="Skip the extra read after the file is replaced")
+            command.add_argument("--quick", action="store_true", help="Skip final readback if the replacement write time is unchanged")
             command.add_argument(
                 "--include-hardlinks",
                 action="store_true",
@@ -2768,7 +2738,7 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument(
                 "--ignore-acl-errors",
                 action="store_true",
-                help="On Windows, allow replacement when legacy NTFS ACLs from another PC cannot be merged",
+                help="Windows only. Allow replacement even if original permissions cannot be preserved",
             )
             command.add_argument("--allow-sleep", action="store_true", help="Let Windows sleep during the run")
 
@@ -3005,6 +2975,7 @@ def self_test() -> int:
         _test_campaign()
         _test_budget()
         _test_faults()
+        _test_swap_races()
         _test_safety()
         _test_refusals()
         _test_cli()
@@ -3334,7 +3305,9 @@ def _test_bitrot_and_changed() -> None:
         recorded = load_state(os.path.join(state, "journal.jsonl"))["file.bin"]
         _expect(recorded.get("action") == "verified", f"expected verified, got {recorded}")
         _expect(str(recorded.get("rewritten_at", "")).endswith("Z"), f"expected Z timestamp: {recorded}")
-        _expect(parse_iso("2026-12-29T18:00:00.123456+00:00") == parse_iso("2026-12-29T18:00:00.123456+00:00"), "iso +00:00")
+        expected = datetime(2026, 12, 29, 18, 0, 0, 123456, tzinfo=timezone.utc)
+        for suffix in ("Z", "+00:00"):
+            _expect(parse_iso("2026-12-29T18:00:00.123456" + suffix) == expected, "fractional ISO")
         _expect(parse_iso("2026-12-29T18:00:00Z").tzinfo == timezone.utc, "iso Z")
     finally:
         shutil.rmtree(folder, ignore_errors=True)
@@ -3452,7 +3425,7 @@ def _test_budget() -> None:
 
 
 def _test_faults() -> None:
-    print("  a bad copy never replaces the original")
+    print("  preserve the original on verification failures")
     folder = tempfile.mkdtemp(prefix="filefresh-fault-")
     try:
         path = os.path.join(folder, "data.bin")
@@ -3464,10 +3437,12 @@ def _test_faults() -> None:
         try:
             safe_refresh(path, meta, control, throttle, None, False, fault="corrupt-temp")
             raise AssertionError("corrupt temp should fail")
-        except VerifyError:
+        except CriticalError:
             pass
         _expect(open(path, "rb").read() == payload, "original intact after bad temp")
-        _expect(not os.path.exists(path + TMP_SUFFIX), "temp removed")
+        temps = [n for n in os.listdir(folder) if n.endswith(TMP_SUFFIX)]
+        _expect(len(temps) == 1, "changed temp retained")
+        os.remove(os.path.join(folder, temps[0]))
         _expect(not os.path.exists(path + BAK_SUFFIX), "no backup left")
 
         try:
@@ -3475,13 +3450,69 @@ def _test_faults() -> None:
             raise AssertionError("corrupt final should fail")
         except CriticalError:
             pass
-        _expect(open(path, "rb").read() == payload, "original restored after bad replace")
-        _expect(not os.path.exists(path + BAK_SUFFIX), "backup removed after restore")
-        _expect(not os.path.exists(path + TMP_SUFFIX), "temp removed after restore")
+        _expect(open(path, "rb").read() != payload, "failed copy preserved for inspection")
+        _expect(open(path + BAK_SUFFIX, "rb").read() == payload, "original backup retained")
 
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     print("  ok")
+
+
+def _test_swap_races() -> None:
+    from pathlib import Path
+    from unittest.mock import patch
+
+    print("  concurrent saves and substituted recovery files")
+    real_replace = replace_with_backup
+    for scenario in ("retry", "after-swap", "temp", "backup"):
+        with tempfile.TemporaryDirectory(prefix="filefresh-race-") as base:
+            path = Path(base) / "doc"
+            path.write_bytes(b"original")
+            backup = Path(str(path) + BAK_SUFFIX)
+            saved = path.with_name("saved")
+            attempts = []
+
+            def save_during_delay(_seconds):
+                path.rename(saved)
+                path.write_bytes(b"new edit")
+
+            def swap(dest, src, bak, **kwargs):
+                attempts.append(Path(src))
+                if scenario == "retry" and len(attempts) == 1:
+                    error = PermissionError("sharing violation")
+                    error.winerror = WIN_ERROR_SHARING_VIOLATION
+                    raise error
+                if scenario == "temp":
+                    Path(src).rename(saved)
+                    Path(src).write_bytes(b"unrelated")
+                    raise PermissionError("pre-swap failure")
+                real_replace(dest, src, bak, **kwargs)
+                if scenario == "after-swap":
+                    # Same file identity and length. Only a content check finds this save.
+                    path.write_bytes(b"new edit")
+                if scenario == "backup":
+                    backup.rename(saved)
+                    backup.write_bytes(b"new edit")
+
+            with patch(__name__ + ".replace_with_backup", side_effect=swap), \
+                    patch(__name__ + ".is_win_sharing_violation", return_value=scenario == "retry"), \
+                    patch.object(time, "sleep", side_effect=save_during_delay):
+                try:
+                    safe_refresh(str(path), capture_meta(str(path)), Control(None, False), Throttle(None), None, False)
+                    raise AssertionError(f"{scenario}: expected critical stop")
+                except CriticalError:
+                    pass
+            _expect(len(attempts) == 1, f"{scenario}: no unsafe second swap")
+            if scenario == "retry":
+                _expect(path.read_bytes() == b"new edit" and saved.read_bytes() == b"original", "retry save kept")
+                _expect(attempts[0].read_bytes() == b"original", "retry temp retained")
+            elif scenario == "after-swap":
+                _expect(path.read_bytes() == b"new edit" and backup.read_bytes() == b"original", "both versions kept")
+            elif scenario == "temp":
+                _expect(attempts[0].read_bytes() == b"unrelated", "substituted temp kept")
+                _expect(path.read_bytes() == saved.read_bytes() == b"original", "source and copy kept")
+            else:
+                _expect(backup.read_bytes() == b"new edit" and saved.read_bytes() == b"original", "backup substitution")
 
 
 def _test_safety() -> None:
@@ -3586,7 +3617,7 @@ def _test_safety() -> None:
         try:
             with patch(__name__ + ".replace_with_backup", side_effect=fail_preswap):
                 _expect(run_job(settings) == 3, "pre-swap lock reported as file error")
-            _expect(not Path(str(path) + TMP_SUFFIX).exists(), "unswapped temp cleaned up")
+            _expect(not any(folder.glob("*" + TMP_SUFFIX)), "unswapped temp cleaned up")
             _expect(not Path(str(path) + BAK_SUFFIX).exists(), "no backup created")
             _expect(stat.S_IMODE(path.stat().st_mode) == 0o444, "read-only restored after pre-swap failure")
             if second_old_id:
@@ -3603,9 +3634,10 @@ def _test_safety() -> None:
 
         with patch(__name__ + ".replace_with_backup", side_effect=fail_midswap):
             _expect(run_job(settings) == 2, "mid-swap failure stops critically")
-        _expect(Path(str(path) + TMP_SUFFIX).exists(), "mid-swap temp retained")
+        temps = list(folder.glob("*" + TMP_SUFFIX))
+        _expect(len(temps) == 1, "mid-swap temp retained")
         _expect(Path(str(path) + BAK_SUFFIX).exists(), "mid-swap backup retained")
-        Path(str(path) + TMP_SUFFIX).unlink()
+        temps[0].unlink()
         Path(str(path) + BAK_SUFFIX).unlink()
 
         if os.name == "nt":
@@ -3624,8 +3656,24 @@ def _test_safety() -> None:
                 return real_io_remove(target)
 
             with patch(__name__ + ".io_remove", side_effect=flaky_remove):
-                remove_with_retry(str(probe_del))
+                remove_with_retry(str(probe_del), capture_meta(str(probe_del)))
             _expect(attempts["n"] == 2 and not probe_del.exists(), "WinError 32 retried")
+
+            # Recheck ownership after waiting to retry deletion.
+            probe_del.write_bytes(b"x")
+            attempts["n"] = 0
+
+            def substitute(_seconds):
+                probe_del.rename(folder / "old-probe")
+                probe_del.write_bytes(b"new")
+
+            with patch(__name__ + ".io_remove", side_effect=flaky_remove), patch.object(time, "sleep", substitute):
+                try:
+                    remove_with_retry(str(probe_del), capture_meta(str(probe_del)))
+                    raise AssertionError("deleted another file on retry")
+                except VerifyError:
+                    pass
+            _expect(probe_del.read_bytes() == b"new", "substitution during cleanup preserved")
 
             # NTFS Alternate Data Stream (:Zone.Identifier) survives safe_refresh (normal & --quick)
             # without triggering a false post-swap mtime CriticalError.

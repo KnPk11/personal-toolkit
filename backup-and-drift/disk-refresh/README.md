@@ -150,9 +150,11 @@ The root of a drive (`D:\`) is refused unless you pass `--allow-drive-root`. Poi
 For a normal hard-disk refresh, each file is handled like this:
 
 1. The file is read and hashed. If a previous hash says the bytes have rotted, it stops for that file and does not write.
-2. A new `filename.diskrefresh.tmp` is created exclusively in the same folder, flushed to disk and read back. The app requests cache bypass where supported. A mismatch stops replacement. A matching read cannot guarantee the physical condition of the media.
-3. Windows `ReplaceFile` (or a rename, on other systems) swaps it into place and keeps a `filename.diskrefresh.bak` until the swapped file has also been read back bypassing the OS RAM cache.
-4. The backup is removed after final verification and metadata restoration succeed. A failed final read or metadata error stops the job for inspection.
+2. A temporary file with a random name ending in `.diskrefresh.tmp` is created exclusively in the same folder, flushed to disk and read back. The app requests cache bypass where supported. A mismatch stops replacement. A matching read cannot guarantee the physical condition of the media.
+3. Before each replacement attempt, including retries, the app checks the original and temporary file again. Windows `ReplaceFile` (or a rename on other systems) installs the copy and keeps the original as `filename.diskrefresh.bak`.
+4. By default the app reads the installed copy back and checks its hash. It restores metadata and checks both file identities before removing the backup. Filesystems that change file IDs on rename may trigger a safety stop.
+
+If final verification fails, the job stops and leaves both versions in place. **The normal filename may hold damaged data or a newer save.** The original should be beside it under `filename.diskrefresh.bak`. Check both before using either. There is no automatic rollback after a failed readback.
 
 ### After an interruption
 
@@ -164,9 +166,9 @@ This needs free space at least as large as the biggest file, plus about 64 MB. F
 
 `--in-place` rewrites inside the file and needs no extra space. A power cut during that file can damage it. The script asks you to type `INPLACE`, and a scripted run also needs `--i-accept-risk`.
 
-Safe replace preserves NTFS alternate streams not present on the temp copy (such as `:Zone.Identifier`) and keeps access control lists when Windows can merge them. By default, a failed ACL merge stops replacement so permissions are never silently dropped; on old drives migrated from another PC with orphaned SIDs, run as Administrator or pass `--ignore-acl-errors` if you want replacement to proceed without merging legacy ACLs. In-place refresh keeps existing streams and ACLs directly.
+Safe replace preserves NTFS alternate streams not present on the temp copy (such as `:Zone.Identifier`) and keeps access control lists when Windows can merge them. Leave `--ignore-acl-errors` off unless you accept losing the original permissions. A rename failure can indicate a partial replacement. Inspect the logged paths before retrying. In-place refresh keeps existing streams and ACLs directly.
 
-`--quick` skips the extra read after the swap. The temp file is still checked before the original is touched.
+`--quick` skips the extra read after the swap when the write time is unchanged. It can miss same-size edits that preserve the timestamp. Leave it off for important files. The temp file is still checked before the original is touched.
 
 ## If the drive is already failing
 
