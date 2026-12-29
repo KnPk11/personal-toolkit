@@ -83,7 +83,7 @@ Pause after the current file, not in the middle of it:
 - Or create the `PAUSE` file whose path is printed when the run starts. Delete it to continue.
 - Press `C` or Enter to continue. Press `Q`, or Ctrl+C again, to stop.
 
-A stop during the copy leaves the original file as it was. A stop during the final replace finishes that one file first, because that is the moment the name is being swapped.
+A stop during the copy leaves the original file as it was. A stop during post-replacement verification leaves the backup for inspection. Check the logged paths before resuming.
 
 If a large transfer suddenly runs much slower than the ones before it, the script rests the drive (8 seconds on a hard disk, 15 on flash, then longer if it keeps stalling). You can also set a hard limit:
 
@@ -152,7 +152,9 @@ For a normal hard-disk refresh, each file is handled like this:
 1. The file is read and hashed. If a previous hash says the bytes have rotted, it stops for that file and does not write.
 2. A temporary file with a random name ending in `.diskrefresh.tmp` is created exclusively in the same folder, flushed to disk and read back. The app requests cache bypass where supported. A mismatch stops replacement. A matching read cannot guarantee the physical condition of the media.
 3. Before each replacement attempt, including retries, the app checks the original and temporary file again. Windows `ReplaceFile` (or a rename on other systems) installs the copy and keeps the original as `filename.diskrefresh.bak`.
-4. By default the app reads the installed copy back and checks its hash. On NTFS/ReFS (and POSIX) it verifies persistent file IDs across the swap before removing the backup; on FAT32 and exFAT (where Windows file IDs change on rename or report `0`), it validates size and timestamps and always forces a full uncached SHA-256 readback before removing the backup.
+4. By default the app reads the installed copy back and checks its hash. Windows logs a warning if it has to use buffered verification. The app checks file IDs across replacement unless Windows explicitly reports FAT, FAT32 or exFAT. Unknown filesystems and failed volume queries keep the strict checks.
+
+On **FAT, FAT32 and exFAT**, file IDs can change on rename or be unavailable. Even with `--quick`, the app reads both the installed file and the backup and compares each with the original SHA-256 and byte count. This adds one full backup read per refreshed file. If either check fails, both files stay in place. Failed copies can leave a randomly named temporary file for manual inspection. Keep other programs off the archive until the pass is finished.
 
 If final verification fails, the job stops and leaves both versions in place. **The normal filename may hold damaged data or a newer save.** The original should be beside it under `filename.diskrefresh.bak`. Check both before using either. There is no automatic rollback after a failed readback.
 
@@ -168,7 +170,7 @@ This needs free space at least as large as the biggest file, plus about 64 MB. F
 
 Safe replace preserves NTFS alternate streams not present on the temp copy (such as `:Zone.Identifier`) and keeps access control lists when Windows can merge them. Leave `--ignore-acl-errors` off unless you accept losing the original permissions. A rename failure can indicate a partial replacement. Inspect the logged paths before retrying. In-place refresh keeps existing streams and ACLs directly.
 
-`--quick` skips the extra read after the swap when the write time is unchanged. It can miss same-size edits that preserve the timestamp. Leave it off for important files. The temp file is still checked before the original is touched.
+Outside FAT compatibility mode, `--quick` skips the extra read after the swap when the write time is unchanged. It can miss same-size edits that preserve the timestamp. Leave it off for important files. The temp file is still checked before the original is touched.
 
 ## If the drive is already failing
 

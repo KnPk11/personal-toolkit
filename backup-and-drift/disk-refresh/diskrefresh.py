@@ -55,7 +55,6 @@ ATTR_ENCRYPTED = 0x4000
 ATTR_RECALL = 0x00400000
 ATTR_NORMAL = 0x80
 REPLACEFILE_IGNORE_ACL_ERRORS = 0x4
-FILE_SUPPORTS_OPEN_BY_FILE_ID = 0x01000000
 FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 WIN_ERROR_SHARING_VIOLATION = 32
 FILETIME_EPOCH = 116444736000000000
@@ -1129,8 +1128,7 @@ def _read_hashed_unbuffered_win32(
 ) -> tuple[str, int] | None:
     """Read and SHA-256 a file on Windows bypassing the OS RAM page cache (FILE_FLAG_NO_BUFFERING).
 
-    Returns None only if the underlying filesystem driver rejects unbuffered opens/reads,
-    allowing the caller to fall back cleanly to buffered I/O.
+    Returns None if the driver rejects unbuffered I/O or the aligned buffer is unavailable.
     """
     api = win32()
     kernel32 = api["kernel32"]
@@ -1210,6 +1208,7 @@ def read_hashed(
         uncached = _read_hashed_unbuffered_win32(path, control, throttle, on_bytes=on_bytes)
         if uncached is not None:
             return uncached
+        control.note(f"WARNING: Cache bypass unavailable. Using buffered verification for {path}")
 
     hasher = hashlib.sha256()
     total = 0
@@ -1310,24 +1309,14 @@ def check_pre_swap(path: str, meta: Meta, tmp: str, prepared: Meta, bak: str) ->
 
 
 def stable_file_ids(path: str) -> bool:
-    """True when the filesystem keeps persistent file IDs across renames (NTFS/ReFS/POSIX).
-
-    Returns False only when Windows GetVolumeInformationByHandleW explicitly reports that
-    FILE_SUPPORTS_OPEN_BY_FILE_ID is absent (e.g. FAT32 and exFAT, where FileIndex is derived
-    from directory-entry offsets or reported as 0). Defaults to True (strict) on any query error.
-    """
+    """Use strict identity checks unless Windows explicitly identifies a FAT volume."""
     if os.name != "nt":
-        try:
-            return bool(io_lstat(path).st_ino)
-        except OSError:
-            return True
+        return True
     api = win32()
     kernel32 = api["kernel32"]
     ctypes = api["ctypes"]
-    wintypes = api["wintypes"]
-    target = path if io_exists(path) else (os.path.dirname(path) or path)
     handle = kernel32.CreateFileW(
-        fs_path(target),
+        fs_path(path),
         0,
         0x7,
         None,
@@ -1338,13 +1327,11 @@ def stable_file_ids(path: str) -> bool:
     if handle == api["INVALID_HANDLE"]:
         return True
     try:
-        fs_flags = wintypes.DWORD(0)
+        name = ctypes.create_unicode_buffer(64)
         ok = kernel32.GetVolumeInformationByHandleW(
-            handle, None, 0, None, None, ctypes.byref(fs_flags), None, 0
+            handle, None, 0, None, None, None, name, len(name)
         )
-        if not ok:
-            return True
-        return bool(fs_flags.value & FILE_SUPPORTS_OPEN_BY_FILE_ID)
+        return not ok or name.value.upper() not in {"FAT", "FAT32", "EXFAT"}
     finally:
         kernel32.CloseHandle(handle)
 
@@ -1363,12 +1350,13 @@ def created_file_meta(path: str, opened: os.stat_result, stable_ids: bool = True
 
 
 @contextmanager
-def guard_source(path: str):
+def guard_source(path: str, *, allow_rename: bool = True):
     if os.name == "nt":
         api = win32()
         kernel = api["kernel32"]
-        # Allow readers and the rename required by ReplaceFileW, deny writers.
-        handle = kernel.CreateFileW(fs_path(path), 0x80000000, 1 | 4, None, 3, 0, None)
+        # ReplaceFileW needs delete sharing. After a FAT swap, block renames too.
+        share = 1 | 4 if allow_rename else 1
+        handle = kernel.CreateFileW(fs_path(path), 0x80000000, share, None, 3, 0, None)
         if handle == api["INVALID_HANDLE"]:
             raise api["ctypes"].WinError(api["ctypes"].get_last_error())
         try:
@@ -1393,6 +1381,7 @@ def safe_refresh(
     fault: str | None = None,
     preserve: bool = True,
     ignore_acl_errors: bool = False,
+    stable_ids: bool | None = None,
 ) -> str:
     """Copy aside, check it, then replace. The original stays until the copy matches.
 
@@ -1403,7 +1392,8 @@ def safe_refresh(
     for candidate in (path + TMP_SUFFIX, bak, path + BAD_SUFFIX):
         if os.path.lexists(fs_path(candidate)):
             raise VerifyError(f"Recovery path occupied: {candidate}. Inspect it first.")
-    stable_ids = stable_file_ids(path)
+    if stable_ids is None:
+        stable_ids = stable_file_ids(path)
     cleanup = None
     swapped = False
     try:
@@ -1413,14 +1403,9 @@ def safe_refresh(
             try:
                 with io_open(tmp, "xb") as dest:
                     opened = os.fstat(dest.fileno())
-                    try:
-                        digest, size = copy_hashed(path, dest, control, throttle, on_bytes=on_bytes)
-                    finally:
-                        try:
-                            dest.flush()
-                            opened = os.fstat(dest.fileno())
-                        except OSError:
-                            pass
+                    digest, size = copy_hashed(path, dest, control, throttle, on_bytes=on_bytes)
+                    if not stable_ids:
+                        opened = os.fstat(dest.fileno())
             finally:
                 if opened is not None:
                     cleanup = created_file_meta(tmp, opened, stable_ids=stable_ids)
@@ -1448,16 +1433,18 @@ def safe_refresh(
                     break
                 except OSError as exc:
                     check_pre_swap(path, meta, tmp, prepared, bak)
-                    if is_win_sharing_violation(exc) and attempt < len(delays):
+                    if stable_ids and is_win_sharing_violation(exc) and attempt < len(delays):
                         time.sleep(delays[attempt])
                         continue
                     restore_meta(path, meta, times=False)
+                    if not stable_ids:
+                        raise CriticalError(f"Replacement failed. Inspect {tmp} and {path}. {exc}") from exc
                     cleanup = prepared
                     control.phase = "idle"
                     raise VerifyError(f"Could not replace {path} (original untouched): {exc}") from exc
         if not quick and fault == "corrupt-final":
             flip_first_byte(path)
-        with guard_source(path):
+        with guard_source(path, allow_rename=stable_ids):
             installed = capture_meta(path)
             if stable_ids:
                 bak_expected = meta
@@ -1467,7 +1454,7 @@ def safe_refresh(
             else:
                 # FAT32 and exFAT derive file IDs from directory-entry offsets (or report 0),
                 # so renaming changes st_ino. Validate size/mtime/device on both names and
-                # require a full uncached SHA-256 readback below (even under --quick).
+                # check both hashes before deleting anything, even under --quick.
                 bak_expected = capture_meta(bak)
                 if (
                     bak_expected.identity[0] != meta.identity[0]
@@ -1486,7 +1473,7 @@ def safe_refresh(
                     raise CriticalError(f"File changed during replacement. Inspect {path} and {bak}.")
             # On NTFS, ReplaceFileW merges named streams (such as :Zone.Identifier) onto the
             # replacement file, which updates LastWriteTime. Whenever mtime differs across the
-            # swap—or on filesystems without persistent file IDs—force an uncached SHA-256 readback.
+            # swap or on FAT volumes, request cache bypass even in quick mode.
             if not quick or not stable_ids or installed.mtime_ns != prepared.mtime_ns:
                 final = read_hashed(path, control, throttle, on_bytes=on_bytes, bypass_cache=True)
                 if final != (digest, size):
@@ -1495,15 +1482,35 @@ def safe_refresh(
             restore_meta(path, meta, times=preserve)
             if preserve:
                 installed = dataclasses.replace(installed, mtime_ns=meta.mtime_ns)
-            remove_with_retry(bak, bak_expected, live=(path, installed))
+            if stable_ids:
+                remove_with_retry(bak, bak_expected, live=(path, installed))
+            else:
+                # Metadata alone cannot identify a FAT backup. Hash it last, with
+                # both names guarded. Never retry a deletion using a stale hash.
+                with guard_source(bak, allow_rename=False):
+                    check_source(bak, bak_expected)
+                    original = read_hashed(bak, control, throttle, on_bytes=on_bytes, bypass_cache=True)
+                    if original != (digest, size):
+                        raise CriticalError(f"Backup contents differ. Keep and inspect both {path} and {bak}.")
+                    check_source(path, installed)
+                check_source(bak, bak_expected)
+                io_remove(bak)
         return digest
+    except UserQuit as exc:
+        if swapped:
+            raise UserQuit(f"Stopped after replacement. Inspect {path} and {bak} before resuming.") from exc
+        raise
     except (OSError, VerifyError) as exc:
+        if cleanup is not None and not stable_ids:
+            raise CriticalError(f"Copy stopped. Inspect {tmp} and {path}. {exc}") from exc
         if swapped or control.phase == "replace":
             raise CriticalError(f"Replacement stopped. Inspect {path}, {tmp} and {bak}. {exc}") from exc
         raise
     finally:
         control.phase = "idle"
-        if cleanup is not None:
+        if cleanup is not None and not stable_ids:
+            control.note(f"Temporary file left for inspection: {tmp}")
+        elif cleanup is not None:
             try:
                 remove_with_retry(tmp, cleanup)
             except (OSError, VerifyError) as exc:
@@ -1741,27 +1748,14 @@ def scan(root: str, settings: Settings, log: Logger) -> tuple[list[Planned], lis
 
 
 def probe_writable(directory: str) -> str | None:
-    probe = os.path.join(directory, uuid.uuid4().hex + WRITE_PROBE)
-    stable_ids = stable_file_ids(directory)
+    # TemporaryFile uses delete-on-close on Windows and an unnamed or
+    # immediately unlinked file on POSIX. No cleanup by pathname is needed.
     try:
-        opened = None
-        try:
-            with io_open(probe, "xb") as handle:
-                opened = os.fstat(handle.fileno())
-                try:
-                    handle.write(b"ok")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                finally:
-                    try:
-                        handle.flush()
-                        opened = os.fstat(handle.fileno())
-                    except OSError:
-                        pass
-        finally:
-            if opened is not None:
-                remove_with_retry(probe, created_file_meta(probe, opened, stable_ids=stable_ids))
-    except (OSError, VerifyError, CriticalError) as exc:
+        with tempfile.TemporaryFile(dir=fs_path(directory), suffix=WRITE_PROBE) as handle:
+            handle.write(b"ok")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError as exc:
         return str(exc)
     return None
 
@@ -2703,6 +2697,9 @@ def process_one(
                 inplace_refresh(path, meta, control, throttle, digest, on_bytes=on_bytes, touched=touched)
                 detail = "in-place"
             else:
+                stable_ids = stable_file_ids(path)
+                if not stable_ids:
+                    clock["passes"] = 5
                 safe_refresh(
                     path,
                     meta,
@@ -2713,6 +2710,7 @@ def process_one(
                     on_bytes=on_bytes,
                     preserve=preserve,
                     ignore_acl_errors=settings.ignore_acl_errors,
+                    stable_ids=stable_ids,
                 )
                 detail = "safe"
         except VerifyError as exc:
@@ -2829,7 +2827,7 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--force", action="store_true", help="Rewrite even if the file was refreshed recently")
             command.add_argument("--new-run", action="store_true", help="Do not resume an interrupted run")
             command.add_argument("--accept-bitrot", action="store_true", help="Record changed bytes that still have the old timestamp, and do not rewrite them")
-            command.add_argument("--quick", action="store_true", help="Skip final readback if the replacement write time is unchanged")
+            command.add_argument("--quick", action="store_true", help="Skip final readback if the replacement write time is unchanged (ignored on FAT/exFAT)")
             command.add_argument(
                 "--include-hardlinks",
                 action="store_true",
@@ -3078,6 +3076,7 @@ def self_test() -> int:
         _test_budget()
         _test_faults()
         _test_swap_races()
+        _test_fat_races()
         _test_safety()
         _test_refusals()
         _test_cli()
@@ -3617,6 +3616,69 @@ def _test_swap_races() -> None:
                 _expect(backup.read_bytes() == b"new edit" and saved.read_bytes() == b"original", "backup substitution")
 
 
+def zero_id_stat(st):
+    values = list(st)
+    values[stat.ST_INO] = values[stat.ST_DEV] = 0
+    return os.stat_result(values, {
+        "st_mtime_ns": st.st_mtime_ns,
+        "st_atime_ns": st.st_atime_ns,
+        "st_ctime_ns": st.st_ctime_ns,
+        "st_file_attributes": getattr(st, "st_file_attributes", 0),
+        "st_birthtime_ns": getattr(st, "st_birthtime_ns", st.st_ctime_ns),
+    })
+
+
+def _test_fat_races() -> None:
+    from pathlib import Path
+    from unittest.mock import patch
+
+    print("  FAT same-size, same-timestamp substitutions")
+    real_swap = replace_with_backup
+    real_lstat = io_lstat
+    real_fstat = os.fstat
+
+    for scenario in ("save", "backup", "temp"):
+        with tempfile.TemporaryDirectory(prefix="filefresh-fat-") as root:
+            doc = Path(root) / "document"
+            doc.write_bytes(b"original")
+            saved = Path(root) / "saved"
+            backup = Path(str(doc) + BAK_SUFFIX)
+            temps = []
+
+            def substitute(name):
+                stamp = name.stat().st_mtime_ns
+                name.rename(saved)
+                name.write_bytes(b"new edit")
+                os.utime(name, ns=(stamp, stamp))
+
+            def swap(dest, src, bak, **kwargs):
+                temps.append(Path(src))
+                if scenario == "temp":
+                    substitute(Path(src))
+                    raise PermissionError("simulated pre-swap failure")
+                if scenario == "save":
+                    substitute(doc)
+                real_swap(dest, src, bak, **kwargs)
+                if scenario == "backup":
+                    substitute(backup)
+
+            with patch(__name__ + ".stable_file_ids", return_value=False), \
+                    patch(__name__ + ".io_lstat", side_effect=lambda p: zero_id_stat(real_lstat(p))), \
+                    patch.object(os, "fstat", side_effect=lambda fd: zero_id_stat(real_fstat(fd))), \
+                    patch(__name__ + ".replace_with_backup", side_effect=swap):
+                stopped = False
+                try:
+                    safe_refresh(str(doc), capture_meta(str(doc)), Control(None, False), Throttle(None), None, True)
+                except CriticalError:
+                    stopped = True
+                except VerifyError:
+                    pass
+            changed = temps[0] if scenario == "temp" else backup
+            _expect(changed.exists() and changed.read_bytes() == b"new edit", f"{scenario}: edit lost")
+            _expect(doc.read_bytes() == saved.read_bytes() == b"original", f"{scenario}: original lost")
+            _expect(stopped, f"{scenario}: expected critical stop")
+
+
 def _test_safety() -> None:
     from pathlib import Path
     from unittest.mock import patch
@@ -3804,7 +3866,23 @@ def _test_safety() -> None:
                     with open(ads_stream, "rb") as stream_fh:
                         _expect(b"ZoneId=3" in stream_fh.read(), "ADS stream preserved across ReplaceFileW")
                     _expect(abs(ads_file.stat().st_mtime_ns - ads_stamp) <= MTIME_SLOP_NS, "ADS host mtime restored")
-            _expect(stable_file_ids(str(folder)) is True, "NTFS volume reports persistent file IDs")
+            # A missing capability flag on an unknown volume must not enable FAT mode.
+            api = win32()
+            for name, strict in (("FAT", False), ("FAT32", False), ("exFAT", False),
+                                 ("NTFS", True), ("ReFS", True), ("unknown", True), ("", True)):
+                def volume_name(*args):
+                    args[-2].value = name
+                    return bool(name)
+
+                with patch.object(api["kernel32"], "GetVolumeInformationByHandleW", side_effect=volume_name):
+                    _expect(stable_file_ids(str(folder)) == strict, f"volume policy for {name!r}")
+
+            notes = []
+            control.note = notes.append
+            with patch(__name__ + "._read_hashed_unbuffered_win32", return_value=None):
+                result = read_hashed(str(path), control, throttle, bypass_cache=True)
+            _expect(result == (hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_size), "buffered hash")
+            _expect(any("buffered verification" in msg and str(path) in msg for msg in notes), "cache warning")
 
         # FAT32/exFAT compatibility:
         # 1) File IDs changing on rename (fastfat.sys / exfat.sys directory-entry offset FileIndex).
@@ -3839,20 +3917,8 @@ def _test_safety() -> None:
         _expect(not Path(str(fat_file) + BAK_SUFFIX).exists(), "FAT32 backup removed after SHA-256 verify")
         _expect(abs(fat_file.stat().st_mtime_ns - fat_stamp) <= MTIME_SLOP_NS, "FAT32 mtime restored")
 
-        # 2) st_ino == 0 and st_dev == 0 (CPython 3.12+ Windows FAT32/exFAT stat behavior).
+        # 2) Simulate a filesystem reporting zero IDs for both stat and fstat.
         real_fstat = os.fstat
-
-        def zero_id_stat(st):
-            vals = list(st)
-            vals[stat.ST_INO] = 0
-            vals[stat.ST_DEV] = 0
-            return os.stat_result(vals, {
-                "st_mtime_ns": st.st_mtime_ns,
-                "st_atime_ns": st.st_atime_ns,
-                "st_ctime_ns": st.st_ctime_ns,
-                "st_file_attributes": getattr(st, "st_file_attributes", 0),
-                "st_birthtime_ns": getattr(st, "st_birthtime_ns", st.st_ctime_ns),
-            })
 
         with patch(__name__ + ".stable_file_ids", return_value=False), \
                 patch(__name__ + ".io_lstat", side_effect=lambda p: zero_id_stat(real_lstat(p))), \
