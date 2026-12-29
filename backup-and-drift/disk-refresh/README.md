@@ -130,6 +130,8 @@ py -3 diskrefresh.py refresh "D:\MyArchive" --max-files 20
 py -3 diskrefresh.py refresh "D:\OnePhoto.jpg" --media hdd --yes
 ```
 
+`--exclude` skips matching files and folders (including permission-denied subfolders you want to bypass).
+
 `--dry-run` only counts. It does not read file contents.
 
 These are skipped:
@@ -162,7 +164,7 @@ This needs free space at least as large as the biggest file, plus about 64 MB. F
 
 `--in-place` rewrites inside the file and needs no extra space. A power cut during that file can damage it. The script asks you to type `INPLACE`, and a scripted run also needs `--i-accept-risk`.
 
-Safe replace can drop NTFS alternate streams, such as the "downloaded from the internet" mark. In-place refresh keeps them. Access control lists are kept when Windows can merge them.
+Safe replace preserves NTFS alternate streams not present on the temp copy (such as `:Zone.Identifier`) and keeps access control lists when Windows can merge them. By default, a failed ACL merge stops replacement so permissions are never silently dropped; on old drives migrated from another PC with orphaned SIDs, run as Administrator or pass `--ignore-acl-errors` if you want replacement to proceed without merging legacy ACLs. In-place refresh keeps existing streams and ACLs directly.
 
 `--quick` skips the extra read after the swap. The temp file is still checked before the original is touched.
 

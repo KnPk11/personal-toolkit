@@ -54,6 +54,8 @@ ATTR_OFFLINE = 0x1000
 ATTR_ENCRYPTED = 0x4000
 ATTR_RECALL = 0x00400000
 ATTR_NORMAL = 0x80
+REPLACEFILE_IGNORE_ACL_ERRORS = 0x4
+WIN_ERROR_SHARING_VIOLATION = 32
 FILETIME_EPOCH = 116444736000000000
 
 SYSTEM_DIRS = {"$recycle.bin", "system volume information"}
@@ -113,6 +115,7 @@ class Settings:
     start_at: str | None = None
     skip_hardlinks: bool = True
     include_sparse: bool = False
+    ignore_acl_errors: bool = False
     keys: bool = True
     pause_file: str | None = None
 
@@ -162,8 +165,17 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def ns_to_iso(ns: int) -> str:
+    return datetime.fromtimestamp(ns // 1_000_000_000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def parse_iso(value: str) -> datetime:
-    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    if value.endswith("Z"):
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def human_bytes(n: float) -> str:
@@ -287,6 +299,27 @@ def io_remove(path: str) -> None:
     os.remove(fs_path(path))
 
 
+def is_win_sharing_violation(exc: BaseException) -> bool:
+    return (
+        os.name == "nt"
+        and isinstance(exc, OSError)
+        and getattr(exc, "winerror", None) == WIN_ERROR_SHARING_VIOLATION
+    )
+
+
+def remove_with_retry(path: str) -> None:
+    delays = (0.05, 0.1, 0.25, 0.5)
+    for attempt in range(len(delays) + 1):
+        try:
+            io_remove(path)
+            return
+        except OSError as exc:
+            if attempt < len(delays) and is_win_sharing_violation(exc):
+                time.sleep(delays[attempt])
+                continue
+            raise
+
+
 def io_replace(src: str, dst: str) -> None:
     os.replace(fs_path(src), fs_path(dst))
 
@@ -358,7 +391,9 @@ def excluded_name(rel: str, patterns: list[str]) -> bool:
     name_cf = name.casefold()
     for pattern in patterns:
         pat = pattern.replace("\\", "/") if os.name == "nt" else pattern
-        pat = pat.casefold()
+        pat = pat.rstrip("/").casefold()
+        if not pat:
+            continue
         if fnmatch.fnmatch(name_cf, pat) or fnmatch.fnmatch(rel_cf, pat):
             return True
     return False
@@ -935,14 +970,21 @@ def set_windows_attrs(path: str, attrs: int) -> None:
         raise OSError(err, f"Could not restore file attributes ({err})")
 
 
-def replace_windows(dest: str, src: str, backup: str) -> None:
+def replace_windows(dest: str, src: str, backup: str, ignore_acl_errors: bool = False) -> None:
     """Replace dest with src and keep a backup. Create time and ACLs stay when Windows can merge them."""
     api = win32()
-    flags = 0  # Fail if Windows cannot merge metadata.
+    # REPLACEFILE_WRITE_THROUGH (0x1) is documented as unsupported on ReplaceFileW;
+    # data durability comes from FlushFileBuffers (os.fsync) before replacement.
+    flags = REPLACEFILE_IGNORE_ACL_ERRORS if ignore_acl_errors else 0
     ok = api["kernel32"].ReplaceFileW(fs_path(dest), fs_path(src), fs_path(backup), flags, None, None)
     if not ok:
         err = api["ctypes"].get_last_error()
-        raise OSError(err, f"Could not replace the file ({err})")
+        hint = ""
+        if not ignore_acl_errors and err in (5, 1175, 1176, 1177, 1307, 1314):
+            hint = " (if legacy NTFS ACLs from another PC block merging, run as Administrator or pass --ignore-acl-errors)"
+        exc = OSError(err, f"Could not replace the file ({err}){hint}")
+        exc.winerror = err
+        raise exc
 
 
 def apply_priority(level: str) -> None:
@@ -1216,9 +1258,9 @@ def flip_first_byte(path: str) -> None:
         handle.write(bytes([data[0] ^ 0xFF]))
 
 
-def replace_with_backup(dest: str, src: str, backup: str) -> None:
+def replace_with_backup(dest: str, src: str, backup: str, ignore_acl_errors: bool = False) -> None:
     if os.name == "nt":
-        replace_windows(dest, src, backup)
+        replace_windows(dest, src, backup, ignore_acl_errors=ignore_acl_errors)
         return
     io_replace(dest, backup)
     try:
@@ -1231,12 +1273,12 @@ def replace_with_backup(dest: str, src: str, backup: str) -> None:
     fsync_dir(dest)
 
 
-def restore_backup(dest: str, backup: str) -> None:
+def restore_backup(dest: str, backup: str, ignore_acl_errors: bool = False) -> None:
     bad = dest + BAD_SUFFIX
     if os.path.lexists(fs_path(bad)):
         raise CriticalError(f"Recovery path occupied: {bad}. Inspect both files.")
     if os.name == "nt":
-        replace_windows(dest, backup, bad)
+        replace_windows(dest, backup, bad, ignore_acl_errors=ignore_acl_errors)
     else:
         if io_exists(dest):
             io_replace(dest, bad)
@@ -1250,6 +1292,16 @@ def check_source(path: str, meta: Meta) -> None:
             or current.st_size != meta.size or current.st_mtime_ns != meta.mtime_ns
             or current.st_nlink != meta.nlink or not stat.S_ISREG(current.st_mode)):
         raise VerifyError(f"Source changed during processing: {path}")
+
+
+def source_untouched_pre_swap(path: str, tmp: str, bak: str, meta: Meta) -> bool:
+    if os.path.lexists(fs_path(bak)) or not os.path.lexists(fs_path(tmp)):
+        return False
+    try:
+        check_source(path, meta)
+    except (OSError, VerifyError):
+        return False
+    return True
 
 
 @contextmanager
@@ -1282,6 +1334,7 @@ def safe_refresh(
     on_bytes=None,
     fault: str | None = None,
     preserve: bool = True,
+    ignore_acl_errors: bool = False,
 ) -> str:
     """Copy aside, check it, then replace. The original stays until the copy matches.
 
@@ -1313,39 +1366,77 @@ def safe_refresh(
             check_source(path, meta)
             control.phase = "replace"
             clear_readonly(path, meta)
-            try:
-                replace_with_backup(path, tmp, bak)
-                swapped = True
-                owned = False
-            except OSError as exc:
-                # An interrupted rename can leave the original under the backup name.
+            delays = (0.05, 0.1, 0.25, 0.5)
+            last_exc: OSError | None = None
+            for attempt in range(len(delays) + 1):
+                try:
+                    replace_with_backup(path, tmp, bak, ignore_acl_errors=ignore_acl_errors)
+                    swapped = True
+                    owned = False
+                    last_exc = None
+                    break
+                except OSError as exc:
+                    last_exc = exc
+                    if (
+                        attempt < len(delays)
+                        and is_win_sharing_violation(exc)
+                        and source_untouched_pre_swap(path, tmp, bak, meta)
+                    ):
+                        time.sleep(delays[attempt])
+                        continue
+                    break
+            if last_exc is not None:
+                if source_untouched_pre_swap(path, tmp, bak, meta):
+                    try:
+                        restore_meta(path, meta, times=False)
+                    except OSError as meta_exc:
+                        owned = False
+                        raise CriticalError(
+                            f"Replacement failed and attributes could not be restored for {path}. "
+                            f"Inspect {tmp}: {meta_exc}"
+                        ) from last_exc
+                    control.phase = "idle"
+                    raise VerifyError(f"Could not replace {path} (original untouched): {last_exc}") from last_exc
+                # An interrupted or partial rename can leave the original under the backup name.
                 owned = False
                 if io_exists(path):
-                    check_source(path, meta)
-                    restore_meta(path, meta, times=False)
-                raise CriticalError(f"Replacement failed for {path}. Inspect {tmp} and {bak}: {exc}") from exc
+                    try:
+                        check_source(path, meta)
+                        restore_meta(path, meta, times=False)
+                    except (OSError, VerifyError):
+                        pass
+                raise CriticalError(f"Replacement failed for {path}. Inspect {tmp} and {bak}: {last_exc}") from last_exc
         if not quick and fault == "corrupt-final":
             flip_first_byte(path)
+        need_rollback = False
         with guard_source(path):
             installed = capture_meta(path)
-            # A rename may change file IDs on removable filesystems. Compare
-            # size and write time across the rename, then identity during readback.
-            if fault != "corrupt-final" and (installed.size, installed.mtime_ns) != (prepared.size, prepared.mtime_ns):
+            if fault != "corrupt-final" and installed.size != prepared.size:
                 raise CriticalError(f"File changed during replacement. Inspect {path} and {bak}.")
+            # On NTFS, ReplaceFileW merges named streams (such as :Zone.Identifier) onto the
+            # replacement file, which updates LastWriteTime. Whenever mtime differs across the
+            # swap, force a full uncached SHA-256 readback even if --quick was requested.
+            need_verify = not quick or (
+                fault != "corrupt-final" and installed.mtime_ns != prepared.mtime_ns
+            )
             final = (digest, size)
-            if not quick:
+            if need_verify:
                 final = read_hashed(path, control, throttle, on_bytes=on_bytes, bypass_cache=True)
             check_source(path, installed)
             if final != (digest, size):
-                restore_backup(path, bak)
+                need_rollback = True
+            else:
+                restore_meta(path, meta, times=preserve)
+                remove_with_retry(bak)
+        if need_rollback:
+            restore_backup(path, bak, ignore_acl_errors=ignore_acl_errors)
+            with guard_source(path):
                 restored = read_hashed(path, control, throttle, bypass_cache=True)
                 if restored != (digest, size):
                     raise CriticalError(f"Rollback unconfirmed. Inspect {path} and {path + BAD_SUFFIX}.")
                 restore_meta(path, meta, times=preserve)
-                io_remove(path + BAD_SUFFIX)
-                raise CriticalError(f"Final verification failed. Restored original for {path}. Stopping.")
-            restore_meta(path, meta, times=preserve)
-            io_remove(bak)
+            remove_with_retry(path + BAD_SUFFIX)
+            raise CriticalError(f"Final verification failed. Restored original for {path}. Stopping.")
         return digest
     except (OSError, VerifyError) as exc:
         if swapped or control.phase == "replace":
@@ -1554,6 +1645,11 @@ def scan(root: str, settings: Settings, log: Logger) -> tuple[list[Planned], lis
                 if name.casefold() in SYSTEM_DIRS:
                     counts["system"] += 1
                     continue
+                rel_dir = rel_of(root, full)
+                if excluded_name(rel_dir, settings.exclude):
+                    counts["excluded"] += 1
+                    log.line(f"skip excluded folder  {full}", console=False)
+                    continue
                 # Use io_lstat rather than DirEntry.stat(): on Windows, DirEntry.stat()
                 # comes from WIN32_FIND_DATA where st_dev is always 0, which would falsely
                 # classify every subdirectory as another volume.
@@ -1592,7 +1688,7 @@ def probe_writable(directory: str) -> str | None:
                 handle.flush()
                 os.fsync(handle.fileno())
         finally:
-            io_remove(probe)
+            remove_with_retry(probe)
     except OSError as exc:
         return str(exc)
     return None
@@ -2490,8 +2586,8 @@ def process_one(
             log.line(f"fresh  {human_bytes(size):>10}{_file_rate()}  {rel}", console=settings.verbose)
             return "fresh"
         edited_at = None
-        if kind == "changed" and 0 <= meta.mtime_ns <= time.time_ns():
-            edited_at = datetime.fromtimestamp(meta.mtime_ns / 1e9, timezone.utc).isoformat()
+        if kind == "changed" and 0 <= meta.mtime_ns <= time.time_ns() + MTIME_SLOP_NS:
+            edited_at = ns_to_iso(meta.mtime_ns)
         if (settings.mode == "refresh" and kind == "changed"
                 and not rewrite_due({"rewritten_at": edited_at}, settings.interval_days, settings.force)):
             remember(
@@ -2544,6 +2640,7 @@ def process_one(
                     settings.quick,
                     on_bytes=on_bytes,
                     preserve=preserve,
+                    ignore_acl_errors=settings.ignore_acl_errors,
                 )
                 detail = "safe"
         except VerifyError as exc:
@@ -2668,6 +2765,11 @@ def build_parser() -> argparse.ArgumentParser:
             )
             command.add_argument("--skip-hardlinks", action="store_true", help=argparse.SUPPRESS)
             command.add_argument("--include-sparse", action="store_true")
+            command.add_argument(
+                "--ignore-acl-errors",
+                action="store_true",
+                help="On Windows, allow replacement when legacy NTFS ACLs from another PC cannot be merged",
+            )
             command.add_argument("--allow-sleep", action="store_true", help="Let Windows sleep during the run")
 
     add_common(sub.add_parser("refresh", help="Read, rewrite, and verify files (requires --rewrite on ssd/flash)"), True)
@@ -2716,6 +2818,7 @@ def settings_from_args(args, mode: str) -> Settings:
         start_at=args.start_at,
         skip_hardlinks=True if getattr(args, "skip_hardlinks", False) else not getattr(args, "include_hardlinks", False),
         include_sparse=getattr(args, "include_sparse", False),
+        ignore_acl_errors=getattr(args, "ignore_acl_errors", False),
         pause_file=args.pause_file,
     )
 
@@ -3217,14 +3320,22 @@ def _test_bitrot_and_changed() -> None:
         _expect(open(path, "rb").read().startswith(b"X"), "damaged bytes were not overwritten")
         code = run_job(_quiet(target=folder, state_dir=state, interval_days=365))
         _expect(code == 2, "bitrot stays on record until accepted")
-        # A new modified time is an edit, not rot.
+        # A new modified time is an edit, not rot; a recent edit is recorded, not rewritten.
         with open(path, "r+b", buffering=0) as handle:
             handle.seek(0)
             handle.write(b"Y")
         os.utime(path, None)
+        edited_ino = os.stat(path).st_ino
         code = run_job(_quiet(target=folder, state_dir=state, interval_days=365))
         _expect(code == 0, f"changed-file exit {code}")
         _expect(open(path, "rb").read().startswith(b"Y"), "edit was left in place")
+        if edited_ino:
+            _expect(os.stat(path).st_ino == edited_ino, "recent edit should not be rewritten")
+        recorded = load_state(os.path.join(state, "journal.jsonl"))["file.bin"]
+        _expect(recorded.get("action") == "verified", f"expected verified, got {recorded}")
+        _expect(str(recorded.get("rewritten_at", "")).endswith("Z"), f"expected Z timestamp: {recorded}")
+        _expect(parse_iso("2026-12-29T18:00:00.123456+00:00") == parse_iso("2026-12-29T18:00:00.123456+00:00"), "iso +00:00")
+        _expect(parse_iso("2026-12-29T18:00:00Z").tzinfo == timezone.utc, "iso Z")
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     print("  ok")
@@ -3433,6 +3544,23 @@ def _test_safety() -> None:
 
         with patch(__name__ + ".is_reparse_entry", side_effect=PermissionError("scan")):
             _expect(run_job(settings) == 3, "unreadable scan")
+        locked_dir = folder / "private"
+        locked_dir.mkdir()
+        real_lstat = io_lstat
+
+        def deny_private(target):
+            if os.path.normcase(os.path.abspath(strip_win(target))) == os.path.normcase(str(locked_dir)):
+                raise PermissionError("denied directory")
+            return real_lstat(target)
+
+        with patch(__name__ + ".io_lstat", side_effect=deny_private):
+            _expect(run_job(settings) == 3, "unexcluded unreadable folder blocks refresh")
+            _expect(
+                run_job(dataclasses.replace(settings, exclude=["private/"])) == 0,
+                "excluded unreadable folder skipped cleanly",
+            )
+        locked_dir.rmdir()
+
         (folder / "second").write_bytes(b"second")
         with patch.object(shutil, "disk_usage", side_effect=[
                 SimpleNamespace(free=value) for value in (10**12, 10**12, 0)]):
@@ -3442,6 +3570,90 @@ def _test_safety() -> None:
         old_id = path.stat().st_ino
         _expect(run_job(dataclasses.replace(settings, interval_days=365)) == 0, "old edit")
         _expect(path.stat().st_ino != old_id, "old edit was due for refresh")
+
+        # Pre-swap replacement failure (original untouched, no .bak) records a file error (3),
+        # cleans up .tmp, restores read-only attributes, and refreshes remaining files.
+        os.chmod(path, 0o444)
+        second = folder / "second"
+        second_old_id = second.stat().st_ino
+        real_replace = replace_with_backup
+
+        def fail_preswap(dest, src, backup, **kwargs):
+            if os.path.normcase(dest) == os.path.normcase(str(path)):
+                raise PermissionError("locked before swap")
+            return real_replace(dest, src, backup, **kwargs)
+
+        try:
+            with patch(__name__ + ".replace_with_backup", side_effect=fail_preswap):
+                _expect(run_job(settings) == 3, "pre-swap lock reported as file error")
+            _expect(not Path(str(path) + TMP_SUFFIX).exists(), "unswapped temp cleaned up")
+            _expect(not Path(str(path) + BAK_SUFFIX).exists(), "no backup created")
+            _expect(stat.S_IMODE(path.stat().st_mode) == 0o444, "read-only restored after pre-swap failure")
+            if second_old_id:
+                _expect(second.stat().st_ino != second_old_id, "sibling file still refreshed")
+        finally:
+            os.chmod(path, 0o644)
+
+        # Mid-swap replacement failure (where .bak already exists) halts critically (2) and retains recovery files.
+        def fail_midswap(dest, src, backup, **kwargs):
+            if os.path.normcase(dest) == os.path.normcase(str(path)):
+                Path(backup).write_bytes(b"older edit")
+                raise OSError("interrupted mid-swap")
+            return real_replace(dest, src, backup, **kwargs)
+
+        with patch(__name__ + ".replace_with_backup", side_effect=fail_midswap):
+            _expect(run_job(settings) == 2, "mid-swap failure stops critically")
+        _expect(Path(str(path) + TMP_SUFFIX).exists(), "mid-swap temp retained")
+        _expect(Path(str(path) + BAK_SUFFIX).exists(), "mid-swap backup retained")
+        Path(str(path) + TMP_SUFFIX).unlink()
+        Path(str(path) + BAK_SUFFIX).unlink()
+
+        if os.name == "nt":
+            # Transient WinError 32 sharing violation retries cleanly.
+            probe_del = folder / "transient.bin"
+            probe_del.write_bytes(b"x")
+            attempts = {"n": 0}
+            real_io_remove = io_remove
+
+            def flaky_remove(target):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    err = PermissionError("sharing violation")
+                    err.winerror = WIN_ERROR_SHARING_VIOLATION
+                    raise err
+                return real_io_remove(target)
+
+            with patch(__name__ + ".io_remove", side_effect=flaky_remove):
+                remove_with_retry(str(probe_del))
+            _expect(attempts["n"] == 2 and not probe_del.exists(), "WinError 32 retried")
+
+            # NTFS Alternate Data Stream (:Zone.Identifier) survives safe_refresh (normal & --quick)
+            # without triggering a false post-swap mtime CriticalError.
+            ads_file = folder / "downloaded.bin"
+            ads_file.write_bytes(b"downloaded-payload")
+            ads_stream = str(ads_file) + ":Zone.Identifier"
+            ads_supported = True
+            try:
+                with open(ads_stream, "wb") as stream_fh:
+                    stream_fh.write(b"[ZoneTransfer]\r\nZoneId=3\r\n")
+            except OSError:
+                ads_supported = False
+            if ads_supported:
+                ads_stamp = _set_past(str(ads_file))
+                for quick_mode in (False, True):
+                    code = run_job(
+                        dataclasses.replace(
+                            settings,
+                            target=str(ads_file),
+                            quick=quick_mode,
+                            interval_days=0,
+                        )
+                    )
+                    _expect(code == 0, f"NTFS ADS refresh failed (quick={quick_mode}): exit {code}")
+                    _expect(ads_file.read_bytes() == b"downloaded-payload", "ADS host bytes intact")
+                    with open(ads_stream, "rb") as stream_fh:
+                        _expect(b"ZoneId=3" in stream_fh.read(), "ADS stream preserved across ReplaceFileW")
+                    _expect(abs(ads_file.stat().st_mtime_ns - ads_stamp) <= MTIME_SLOP_NS, "ADS host mtime restored")
     print("  ok")
 
 
