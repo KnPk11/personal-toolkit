@@ -71,7 +71,9 @@ Creation time is what Explorer shows as "Date created", and some photo views sor
 
 On Windows, creation time, modified time, and access time are all restored. On other systems there is often no creation time to restore; modified time still is.
 
-Dates are only put back on files the refresh actually rewrote. A `verify`, or a file that is skipped, is not written to at all, not even its timestamps. If a file is edited while it is being read, the refresh leaves it alone and it keeps its new modified time, so backup tools still see the edit.
+Keep the archive idle during refresh. Close editors and pause sync tools. Safe mode checks file identity, size, link count and exact modification time before replacement. Windows also blocks ordinary writers during copying and final verification. On POSIX the lock is advisory. Renames and uncooperative writers can still race these checks.
+
+Verify leaves target files alone. It writes logs and the journal in the state folder, so keep that folder outside the archive. The filesystem may update access times on reads.
 
 ## Pause, and a drive that is struggling
 
@@ -99,7 +101,7 @@ The journal remembers each file's size, modified time, SHA-256, and when it was 
 
 - Within 365 days, a later run reads the file and compares the hash. If it matches, it does not write it again.
 - If the size and modified time are unchanged but the hash is not, that is reported as bit rot. The file is not overwritten. Compare it with another backup before you replace it. The paths are listed at the end and in `bitrot.txt` next to the journal.
-- If you edited the file (the modified time or the size moved), the new bytes are recorded and not rewritten. That write is already fresh.
+- When both the hash and the size or modification time change, the refresh interval is measured from the file's modification time. Old edits are due immediately. A verify pass does not reset their age.
 - `--force` rewrites anyway. `--interval-days 0` rewrites on every completed run. An interrupted run still resumes.
 - `--new-run` ignores an unfinished run and starts over.
 
@@ -146,11 +148,15 @@ The root of a drive (`D:\`) is refused unless you pass `--allow-drive-root`. Poi
 For a normal hard-disk refresh, each file is handled like this:
 
 1. The file is read and hashed. If a previous hash says the bytes have rotted, it stops for that file and does not write.
-2. The bytes are written to `filename.diskrefresh.tmp` in the same folder, flushed to disk (`fsync`), and read back bypassing the OS RAM page cache (`FILE_FLAG_NO_BUFFERING` on Windows / `POSIX_FADV_DONTNEED` on Linux) so the physical media sectors are genuinely verified. If they differ, the temp file is deleted and the original is untouched.
+2. A new `filename.diskrefresh.tmp` is created exclusively in the same folder, flushed to disk and read back. The app requests cache bypass where supported. A mismatch stops replacement. A matching read cannot guarantee the physical condition of the media.
 3. Windows `ReplaceFile` (or a rename, on other systems) swaps it into place and keeps a `filename.diskrefresh.bak` until the swapped file has also been read back bypassing the OS RAM cache.
-4. The backup is deleted only after that check. Creation time, modified time, and attributes (including read-only, hidden, and system flags) are put back.
+4. The backup is removed after final verification and metadata restoration succeed. A failed final read or metadata error stops the job for inspection.
 
-A crash before the swap leaves the original and a temp file. The next run deletes the temp file. A crash after the swap leaves the backup; the next run restores it if the original name is missing, or keeps both and refuses to touch them if they differ.
+### After an interruption
+
+The app leaves possible recovery files alone, including names ending in `.diskrefresh.tmp`, `.diskrefresh.bak`, `.diskrefresh.bad` or `.diskrefresh.write-test`. Refresh stops before writing if the scan finds these names or unreadable entries. Verify checks the other readable files and reports an incomplete pass.
+
+Inspect the logged paths. Preserve all versions on another drive and compare them with a trusted backup or earlier checksum. If the original name is missing, the `.diskrefresh.bak` file may be the original. Restore a confirmed good copy and move remaining recovery files outside the target before retrying. A filename alone cannot establish which copy is good.
 
 This needs free space at least as large as the biggest file, plus about 64 MB. Files that do not fit are skipped and listed. Free some space and run the same command again.
 
@@ -181,7 +187,7 @@ Bit rot that is already in a file is reported, not repaired. Rewriting would onl
 
 `--state-dir D:\logs\photos-job` stores that job somewhere else. If you put it on the disk you are refreshing, the script warns you.
 
-Exit codes: `0` finished, `1` refused or cancelled, `2` bit rot or a rewrite that did not check out, `3` a file could not be read, `4` you stopped it, `5` nothing could be refreshed because the disk is too full.
+Exit codes are `0` for success, `1` for refusal or cancellation, `2` for bit rot or critical refresh failure, `3` for file errors, unreadable scan entries or possible recovery files, `4` for a user stop and `5` for insufficient space, even if some files succeeded.
 
 ## What this is not
 

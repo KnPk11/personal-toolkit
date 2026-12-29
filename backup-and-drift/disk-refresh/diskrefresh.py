@@ -26,6 +26,7 @@ import shutil
 import signal
 import stat
 import sys
+from contextlib import contextmanager
 import tempfile
 import time
 import traceback
@@ -137,6 +138,7 @@ class Meta:
     nlink: int
     attrs: int
     ctime_ns: int | None
+    identity: tuple[int, int]
 
 
 @dataclasses.dataclass
@@ -339,17 +341,11 @@ def flags_of(st) -> tuple[bool, bool, bool, int]:
 
 
 def is_reparse_entry(entry: os.DirEntry) -> bool:
-    try:
-        if entry.is_symlink():
-            return True
-    except OSError:
+    if entry.is_symlink():
         return True
     if os.name != "nt":
         return False
-    try:
-        st = entry.stat(follow_symlinks=False)
-    except OSError:
-        return True
+    st = entry.stat(follow_symlinks=False)
     return bool(getattr(st, "st_file_attributes", 0) & ATTR_REPARSE)
 
 
@@ -942,7 +938,7 @@ def set_windows_attrs(path: str, attrs: int) -> None:
 def replace_windows(dest: str, src: str, backup: str) -> None:
     """Replace dest with src and keep a backup. Create time and ACLs stay when Windows can merge them."""
     api = win32()
-    flags = 0x1 | 0x2  # WRITE_THROUGH | IGNORE_MERGE_ERRORS
+    flags = 0  # Fail if Windows cannot merge metadata.
     ok = api["kernel32"].ReplaceFileW(fs_path(dest), fs_path(src), fs_path(backup), flags, None, None)
     if not ok:
         err = api["ctypes"].get_last_error()
@@ -1012,6 +1008,7 @@ def capture_meta(path: str) -> Meta:
         nlink=int(st.st_nlink),
         attrs=attrs,
         ctime_ns=ctime,
+        identity=(st.st_dev, st.st_ino),
     )
 
 
@@ -1178,12 +1175,12 @@ def read_hashed(
     return hasher.hexdigest(), total
 
 
-def copy_hashed(src: str, dst: str, control: Control, throttle: Throttle, on_bytes=None) -> tuple[str, int]:
+def copy_hashed(src: str, dest, control: Control, throttle: Throttle, on_bytes=None) -> tuple[str, int]:
     hasher = hashlib.sha256()
     total = 0
     unflushed = 0
     flush_step = 64 * 1024 * 1024
-    with io_open(src, "rb") as source, io_open(dst, "wb") as dest:
+    with io_open(src, "rb") as source:
         while True:
             control.phase = "copy"
             control.check_point()
@@ -1223,8 +1220,6 @@ def replace_with_backup(dest: str, src: str, backup: str) -> None:
     if os.name == "nt":
         replace_windows(dest, src, backup)
         return
-    if io_exists(backup):
-        io_remove(backup)
     io_replace(dest, backup)
     try:
         io_replace(src, dest)
@@ -1238,7 +1233,8 @@ def replace_with_backup(dest: str, src: str, backup: str) -> None:
 
 def restore_backup(dest: str, backup: str) -> None:
     bad = dest + BAD_SUFFIX
-    silent_remove(bad)
+    if os.path.lexists(fs_path(bad)):
+        raise CriticalError(f"Recovery path occupied: {bad}. Inspect both files.")
     if os.name == "nt":
         replace_windows(dest, backup, bad)
     else:
@@ -1246,6 +1242,34 @@ def restore_backup(dest: str, backup: str) -> None:
             io_replace(dest, bad)
         io_replace(backup, dest)
         fsync_dir(dest)
+
+
+def check_source(path: str, meta: Meta) -> None:
+    current = io_lstat(path)
+    if ((current.st_dev, current.st_ino) != meta.identity
+            or current.st_size != meta.size or current.st_mtime_ns != meta.mtime_ns
+            or current.st_nlink != meta.nlink or not stat.S_ISREG(current.st_mode)):
+        raise VerifyError(f"Source changed during processing: {path}")
+
+
+@contextmanager
+def guard_source(path: str):
+    if os.name == "nt":
+        api = win32()
+        kernel = api["kernel32"]
+        # Allow readers and the rename required by ReplaceFileW, deny writers.
+        handle = kernel.CreateFileW(fs_path(path), 0x80000000, 1 | 4, None, 3, 0, None)
+        if handle == api["INVALID_HANDLE"]:
+            raise api["ctypes"].WinError(api["ctypes"].get_last_error())
+        try:
+            yield
+        finally:
+            kernel.CloseHandle(handle)
+    else:
+        import fcntl
+        with io_open(path, "rb") as source:
+            fcntl.flock(source, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
 
 
 def safe_refresh(
@@ -1257,7 +1281,7 @@ def safe_refresh(
     quick: bool,
     on_bytes=None,
     fault: str | None = None,
-    touched: dict | None = None,
+    preserve: bool = True,
 ) -> str:
     """Copy aside, check it, then replace. The original stays until the copy matches.
 
@@ -1265,56 +1289,71 @@ def safe_refresh(
     """
     tmp = path + TMP_SUFFIX
     bak = path + BAK_SUFFIX
-    if os.path.normcase(os.path.abspath(tmp)) == os.path.normcase(os.path.abspath(path)):
-        raise CriticalError("Internal check failed: temporary name collided with the file.")
-    silent_remove(tmp)
+    for candidate in (tmp, bak, path + BAD_SUFFIX):
+        if os.path.lexists(fs_path(candidate)):
+            raise VerifyError(f"Recovery path occupied: {candidate}. Inspect it first.")
+    owned = False
+    swapped = False
     try:
-        digest, size = copy_hashed(path, tmp, control, throttle, on_bytes=on_bytes)
-    except Exception:
-        silent_remove(tmp)
-        raise
-    try:
-        if expected is not None and digest != expected:
-            raise VerifyError("File changed while it was being copied. Original was not modified.")
-        if size != meta.size:
-            raise VerifyError("File changed while it was being copied. Original was not modified.")
-        if fault == "corrupt-temp":
-            flip_first_byte(tmp)
-        readback, read_size = read_hashed(tmp, control, throttle, on_bytes=on_bytes, bypass_cache=True)
-        if readback != digest or read_size != size:
-            raise VerifyError(
-                "The temporary copy did not match what was read. Original was not modified."
-            )
-        current = io_lstat(path)
-        if current.st_size != meta.size or abs(int(current.st_mtime_ns) - meta.mtime_ns) > MTIME_SLOP_NS:
-            raise VerifyError("File changed while it was being copied. Original was not modified.")
-        if touched is not None:
-            touched["v"] = True
-        clear_readonly(path, meta)
-        control.phase = "replace"
-        replace_with_backup(path, tmp, bak)
-        if not quick:
-            if fault == "corrupt-final":
-                flip_first_byte(path)
-            final, final_size = read_hashed(path, control, throttle, on_bytes=on_bytes, bypass_cache=True)
-            if final != digest or final_size != size:
+        with guard_source(path):
+            check_source(path, meta)
+            with io_open(tmp, "xb") as dest:
+                owned = True
+                digest, size = copy_hashed(path, dest, control, throttle, on_bytes=on_bytes)
+            if size != meta.size or (expected is not None and digest != expected):
+                raise VerifyError("Source changed during copy. Original left alone.")
+            if fault == "corrupt-temp":
+                flip_first_byte(tmp)
+            readback = read_hashed(tmp, control, throttle, on_bytes=on_bytes, bypass_cache=True)
+            if readback != (digest, size):
+                raise VerifyError("Temporary copy failed verification. Original left alone.")
+            prepared = capture_meta(tmp)
+            if os.path.lexists(fs_path(bak)):
+                raise VerifyError(f"Backup path occupied: {bak}")
+            check_source(path, meta)
+            control.phase = "replace"
+            clear_readonly(path, meta)
+            try:
+                replace_with_backup(path, tmp, bak)
+                swapped = True
+                owned = False
+            except OSError as exc:
+                # An interrupted rename can leave the original under the backup name.
+                owned = False
+                if io_exists(path):
+                    check_source(path, meta)
+                    restore_meta(path, meta, times=False)
+                raise CriticalError(f"Replacement failed for {path}. Inspect {tmp} and {bak}: {exc}") from exc
+        if not quick and fault == "corrupt-final":
+            flip_first_byte(path)
+        with guard_source(path):
+            installed = capture_meta(path)
+            # A rename may change file IDs on removable filesystems. Compare
+            # size and write time across the rename, then identity during readback.
+            if fault != "corrupt-final" and (installed.size, installed.mtime_ns) != (prepared.size, prepared.mtime_ns):
+                raise CriticalError(f"File changed during replacement. Inspect {path} and {bak}.")
+            final = (digest, size)
+            if not quick:
+                final = read_hashed(path, control, throttle, on_bytes=on_bytes, bypass_cache=True)
+            check_source(path, installed)
+            if final != (digest, size):
                 restore_backup(path, bak)
-                restored, restored_size = read_hashed(path, control, throttle, on_bytes=None, bypass_cache=True)
-                silent_remove(path + BAD_SUFFIX)
-                if restored == digest and restored_size == size:
-                    raise CriticalError(
-                        "The replaced file did not check out. The previous bytes were put back. Stopping."
-                    )
-                raise CriticalError(
-                    "The replaced file did not check out and the backup could not be confirmed. "
-                    f"Backup left beside the file ({bak}). Stopping."
-                )
-        silent_remove(bak)
+                restored = read_hashed(path, control, throttle, bypass_cache=True)
+                if restored != (digest, size):
+                    raise CriticalError(f"Rollback unconfirmed. Inspect {path} and {path + BAD_SUFFIX}.")
+                restore_meta(path, meta, times=preserve)
+                io_remove(path + BAD_SUFFIX)
+                raise CriticalError(f"Final verification failed. Restored original for {path}. Stopping.")
+            restore_meta(path, meta, times=preserve)
+            io_remove(bak)
         return digest
-    except Exception:
-        silent_remove(tmp)
+    except (OSError, VerifyError) as exc:
+        if swapped or control.phase == "replace":
+            raise CriticalError(f"Stopping after replacement error for {path}. Inspect recovery files: {exc}") from exc
         raise
     finally:
+        if owned:
+            silent_remove(tmp)
         control.phase = "idle"
 
 
@@ -1440,7 +1479,7 @@ def scan(root: str, settings: Settings, log: Logger) -> tuple[list[Planned], lis
         if name.endswith(BAD_SUFFIX):
             leftovers.append(Leftover("bad", full, full[: -len(BAD_SUFFIX)]))
             return
-        if name == WRITE_PROBE:
+        if name.endswith(WRITE_PROBE):
             leftovers.append(Leftover("tmp", full, None))
             return
         try:
@@ -1501,13 +1540,14 @@ def scan(root: str, settings: Settings, log: Logger) -> tuple[list[Planned], lis
         for entry in entries:
             name = entry.name
             full = os.path.join(current, name)
-            if is_reparse_entry(entry):
-                counts["links"] += 1
-                log.line(f"skip link  {full}", console=False)
-                continue
             try:
+                if is_reparse_entry(entry):
+                    counts["links"] += 1
+                    log.line(f"skip link  {full}", console=False)
+                    continue
                 is_dir = entry.is_dir(follow_symlinks=False)
-            except OSError:
+            except OSError as exc:
+                log.line(f"unreadable  {full}  {exc}", console=False)
                 counts["unreadable"] += 1
                 continue
             if is_dir:
@@ -1519,7 +1559,8 @@ def scan(root: str, settings: Settings, log: Logger) -> tuple[list[Planned], lis
                 # classify every subdirectory as another volume.
                 try:
                     st = io_lstat(full)
-                except OSError:
+                except OSError as exc:
+                    log.line(f"unreadable  {full}  {exc}", console=False)
                     counts["unreadable"] += 1
                     continue
                 if root_dev and st.st_dev and st.st_dev != root_dev:
@@ -1530,7 +1571,8 @@ def scan(root: str, settings: Settings, log: Logger) -> tuple[list[Planned], lis
                 continue
             try:
                 is_file = entry.is_file(follow_symlinks=False)
-            except OSError:
+            except OSError as exc:
+                log.line(f"unreadable  {full}  {exc}", console=False)
                 counts["unreadable"] += 1
                 continue
             if is_file:
@@ -1540,65 +1582,20 @@ def scan(root: str, settings: Settings, log: Logger) -> tuple[list[Planned], lis
     return items, leftovers, counts
 
 
-def apply_leftovers(leftovers: list[Leftover], control: Control, throttle: Throttle, log: Logger) -> set[str]:
-    blocked: set[str] = set()
-    for item in leftovers:
-        if item.kind == "tmp":
-            try:
-                io_remove(item.path)
-                log.line(f"removed partial temp  {item.path}", console=False)
-            except OSError as exc:
-                log.warn(f"Could not remove leftover temp {item.path}: {exc}")
-            continue
-        if item.kind == "bad":
-            log.warn(f"Leftover failed copy was left in place: {item.path}")
-            if item.original:
-                blocked.add(os.path.abspath(item.original))
-            continue
-        if item.kind != "bak" or not item.original:
-            continue
-        original = item.original
-        if not io_exists(original):
-            try:
-                io_replace(item.path, original)
-                log.warn(f"Restored {original} from a leftover backup.")
-            except OSError as exc:
-                log.error(f"Could not restore {original} from {item.path}: {exc}")
-                blocked.add(os.path.abspath(original))
-            continue
-        try:
-            control.phase = "read"
-            live, _ = read_hashed(original, control, throttle)
-            backed, _ = read_hashed(item.path, control, throttle)
-        except (OSError, UserQuit) as exc:
-            log.error(f"Could not compare backup {item.path}: {exc}")
-            blocked.add(os.path.abspath(original))
-            continue
-        if live == backed:
-            silent_remove(item.path)
-            log.line(f"removed matching leftover backup  {item.path}", console=False)
-        else:
-            log.error(
-                "A leftover backup does not match the file. Neither was changed: "
-                + original
-            )
-            blocked.add(os.path.abspath(original))
-    return blocked
-
-
 def probe_writable(directory: str) -> str | None:
-    probe = os.path.join(directory, WRITE_PROBE)
+    probe = os.path.join(directory, uuid.uuid4().hex + WRITE_PROBE)
     try:
-        with io_open(probe, "wb") as handle:
-            handle.write(b"ok")
-            handle.flush()
-            os.fsync(handle.fileno())
+        handle = io_open(probe, "xb")
+        try:
+            with handle:
+                handle.write(b"ok")
+                handle.flush()
+                os.fsync(handle.fileno())
+        finally:
+            io_remove(probe)
     except OSError as exc:
-        silent_remove(probe)
         return str(exc)
-    else:
-        silent_remove(probe)
-        return None
+    return None
 
 
 def confirm(prompt: str, accept: set[str] | None = None) -> str:
@@ -1740,24 +1737,6 @@ def run_job(settings: Settings) -> int:
         sleep_s, max_mbps, cool = effective_speeds(settings)
         throttle = Throttle(max_mbps)
         guard = DriveGuard(cool, settings.adapt and settings.mode == "refresh")
-        blocked: set[str] = set()
-        if leftovers:
-            blocked = apply_leftovers(leftovers, control, throttle, log)
-            if any(item.kind == "bak" and item.original and not io_exists(item.original) for item in leftovers):
-                pass
-            restored = False
-            for item in leftovers:
-                if item.kind == "bak" and item.original and io_exists(item.original):
-                    # apply_leftovers may have created it. Rescan if any bak was restored
-                    # onto a missing name. Detect by comparing the plan.
-                    pass
-            # Rescan when a backup may have become a real file again.
-            before = {item.path for item in items}
-            items, leftovers_after, _counts = scan(root, settings, log)
-            if leftovers_after or {item.path for item in items} != before:
-                log.line("File list updated after leftover recovery.", console=True)
-            leftovers = leftovers_after
-
         journal = open(journal_path, "a", encoding="utf-8", newline="\n")
         totals = run_files(
             settings,
@@ -1769,11 +1748,16 @@ def run_job(settings: Settings) -> int:
             control,
             throttle,
             guard,
-            blocked,
             sleep_s,
             log,
             state_dir,
         )
+        issues = scan_counts["unreadable"] + len(leftovers)
+        if issues:
+            totals["errors"] += issues
+            totals["error_paths"].extend(item.path + "  inspect manually" for item in leftovers)
+            if scan_counts["unreadable"]:
+                totals["error_paths"].append(f"{scan_counts['unreadable']} unreadable scan entries. See session.log.")
         exit_code = finish_campaign(settings, state_dir, campaign, totals, log)
         return exit_code
     except UserQuit as exc:
@@ -1895,7 +1879,7 @@ def preflight_and_maybe_stop(
         parts = [f"{name} {count}" for name, count in sorted(scan_counts.items())]
         log.line("Skipped while scanning: " + ", ".join(parts), console=True)
     if leftovers:
-        log.line(f"Leftovers:  {len(leftovers)} partial temp/backup files from an interrupted run.", console=True)
+        log.line(f"Leftovers:  {len(leftovers)} possible recovery files.", console=True)
     if settings.mode == "refresh" and not settings.in_place and largest and free >= 0:
         if largest.size + SPACE_MARGIN > free:
             log.warn(
@@ -1909,7 +1893,13 @@ def preflight_and_maybe_stop(
     log.line("Press P or Ctrl+C once to pause after the current file. Press Q or Ctrl+C again to stop.", console=True)
     log.line("Creating the pause file pauses from another window. Delete it, or press C, to continue.", console=True)
 
-    if not items and not leftovers:
+    if leftovers or scan_counts["unreadable"]:
+        for item in leftovers:
+            log.warn(f"Possible recovery file left untouched: {item.path}")
+        if settings.mode == "refresh" or not items or settings.dry_run:
+            log.error("Incomplete scan or possible recovery files. Inspect before refreshing.")
+            return 3, items
+    if not items:
         log.line("Nothing to do.", console=True)
         return 0, items
     if settings.dry_run:
@@ -1962,7 +1952,7 @@ def begin_campaign(settings: Settings, root: str, state_dir: str, log: Logger) -
 
 
 def finish_campaign(settings: Settings, state_dir: str, campaign: dict, totals: dict, log: Logger) -> int:
-    finished = not totals["stopped_early"] and totals["space_skips"] == 0
+    finished = not totals["stopped_early"] and not (totals["space_skips"] or totals["errors"] or totals["bitrot"])
     campaign["finished"] = finished
     campaign["updated"] = now_iso()
     campaign["totals"] = {key: totals[key] for key in totals if key != "bitrot_paths" and key != "error_paths"}
@@ -1987,7 +1977,7 @@ def finish_campaign(settings: Settings, state_dir: str, campaign: dict, totals: 
         return 3
     if totals["user_quit"]:
         return 4
-    if settings.mode == "refresh" and totals["space_skips"] and totals["rewritten"] == 0 and totals["fresh"] == 0:
+    if settings.mode == "refresh" and totals["space_skips"]:
         return 5
     return 0
 
@@ -2036,7 +2026,9 @@ def render_summary(settings: Settings, totals: dict, finished: bool) -> str:
             )
         else:
             lines.append(f"  speed: {human_rate(avg_io)} avg in {human_seconds(elapsed_s)}")
-    if settings.preserve_times:
+    if settings.mode == "verify":
+        lines.append("  timestamps: no restoration requested in verify mode")
+    elif settings.preserve_times:
         lines.append("  timestamps: original creation and modified times were put back")
     else:
         lines.append("  timestamps: left as the filesystem updated them")
@@ -2050,6 +2042,8 @@ def render_summary(settings: Settings, totals: dict, finished: bool) -> str:
         lines.extend("    " + path for path in totals["error_paths"][:50])
     if finished:
         lines.append("  This pass walked the whole file list.")
+    elif totals["errors"] or totals["bitrot"] or totals["space_skips"]:
+        lines.append("  Incomplete pass. Review the errors and skipped files before retrying.")
     else:
         lines.append("  This pass stopped early. Run the same command again to continue.")
     return "\n".join(lines)
@@ -2065,7 +2059,6 @@ def run_files(
     control: Control,
     throttle: Throttle,
     guard: DriveGuard,
-    blocked: set[str],
     sleep_s: float,
     log: Logger,
     state_dir: str,
@@ -2216,13 +2209,6 @@ def run_files(
             draw(_item.rel, shown, _item.size)
 
         draw(item.rel, 0, item.size)
-        if os.path.abspath(item.path) in blocked:
-            log.warn(f"Skipped, needs attention (see the leftover backup): {item.rel}")
-            totals["errors"] += 1
-            totals["error_paths"].append(item.rel + "  leftover backup differs")
-            done_bytes += item.size
-            handled += 1
-            continue
         try:
             outcome = process_one(
                 settings,
@@ -2382,7 +2368,7 @@ def process_one(
     try:
         if not io_exists(path):
             log.line(f"gone  {rel}", console=False)
-            return "other"
+            return "error"
         meta = capture_meta(path)
     except OSError as exc:
         log.error(f"{rel}  {exc}")
@@ -2447,9 +2433,14 @@ def process_one(
             log.error(f"{rel}  could not read: {exc}")
             remember(journal, state, campaign, rel, "error", "error", None, meta.size, meta.mtime_ns, None, str(exc))
             return "error"
+        try:
+            check_source(path, meta)
+        except (VerifyError, OSError) as exc:
+            log.error(str(exc))
+            return "error"
         if size != meta.size:
             log.warn(f"{rel} changed while it was being read. Left it alone.")
-            return "other"
+            return "error"
 
         kind = classify(old, size, meta.mtime_ns, digest)
         if kind == "bitrot" and not settings.accept_bitrot:
@@ -2498,7 +2489,11 @@ def process_one(
             )
             log.line(f"fresh  {human_bytes(size):>10}{_file_rate()}  {rel}", console=settings.verbose)
             return "fresh"
-        if settings.mode == "refresh" and kind == "changed" and not settings.force:
+        edited_at = None
+        if kind == "changed" and 0 <= meta.mtime_ns <= time.time_ns():
+            edited_at = datetime.fromtimestamp(meta.mtime_ns / 1e9, timezone.utc).isoformat()
+        if (settings.mode == "refresh" and kind == "changed"
+                and not rewrite_due({"rewritten_at": edited_at}, settings.interval_days, settings.force)):
             remember(
                 journal,
                 state,
@@ -2509,13 +2504,13 @@ def process_one(
                 digest,
                 size,
                 meta.mtime_ns,
-                now_iso(),
+                edited_at,
                 "content changed since the last record; left as-is because that write is recent",
             )
             log.line(f"changed, recorded, not rewritten  {rel}", console=settings.verbose)
             return "verified"
         if settings.mode == "verify":
-            rewritten_at = old.get("rewritten_at") if old and kind == "match" else (now_iso() if kind == "changed" else None)
+            rewritten_at = old.get("rewritten_at") if old and kind == "match" else edited_at
             remember(journal, state, campaign, rel, "verified", "ok", digest, size, meta.mtime_ns, rewritten_at, kind)
             log.line(f"verified  {human_bytes(size):>10}{_file_rate()}  {rel}", console=settings.verbose)
             return "verified"
@@ -2548,7 +2543,7 @@ def process_one(
                     digest,
                     settings.quick,
                     on_bytes=on_bytes,
-                    touched=touched,
+                    preserve=preserve,
                 )
                 detail = "safe"
         except VerifyError as exc:
@@ -2572,7 +2567,7 @@ def process_one(
             try:
                 restore_meta(path, meta, times=preserve)
             except OSError as exc:
-                log.warn(f"Could not put the original timestamps back on {rel}: {exc}")
+                raise CriticalError(f"Metadata restoration failed on {rel}: {exc}") from exc
 
 
 def read_hashed_retry(path: str, control: Control, throttle: Throttle, on_bytes) -> tuple[str, int]:
@@ -2907,6 +2902,7 @@ def self_test() -> int:
         _test_campaign()
         _test_budget()
         _test_faults()
+        _test_safety()
         _test_refusals()
         _test_cli()
     except Exception:
@@ -3372,17 +3368,80 @@ def _test_faults() -> None:
         _expect(not os.path.exists(path + BAK_SUFFIX), "backup removed after restore")
         _expect(not os.path.exists(path + TMP_SUFFIX), "temp removed after restore")
 
-        # Leftover backup of a missing file is restored.
-        os.remove(path)
-        _write(path + BAK_SUFFIX, payload)
-        nest_items, leftovers, _counts = scan(folder, _quiet(target=folder), Logger(None, False))
-        _expect(any(item.kind == "bak" for item in leftovers), "backup noticed")
-        blocked = apply_leftovers(leftovers, control, throttle, Logger(None, False))
-        _expect(open(path, "rb").read() == payload, "backup restored")
-        _expect(not blocked, "restored file is not blocked")
-        _ = nest_items
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+    print("  ok")
+
+
+def _test_safety() -> None:
+    from pathlib import Path
+    from unittest.mock import patch
+    from types import SimpleNamespace
+
+    print("  collisions, interrupted writes, and incomplete passes")
+    with tempfile.TemporaryDirectory(prefix="filefresh-safety-") as base:
+        folder = Path(base) / "archive"
+        folder.mkdir()
+        path = folder / "data"
+        path.write_bytes(b"original")
+        state = str(Path(base) / "state")
+        settings = _quiet(target=str(folder), state_dir=state)
+        control, throttle = Control(None, False), Throttle(None)
+        reserved = [folder / name for name in (WRITE_PROBE, "data" + TMP_SUFFIX,
+                    "missing" + BAK_SUFFIX, "data" + BAD_SUFFIX)]
+        for item in reserved:
+            item.write_bytes(b"keep")
+        _expect(probe_writable(str(folder)) is None, "unique write probe")
+        for mode in ("verify", "refresh"):
+            code = run_job(dataclasses.replace(settings, mode=mode))
+            _expect(code == 3, "possible recovery files reported")
+            _expect(all(item.read_bytes() == b"keep" for item in reserved), "collision preserved")
+            _expect(not (folder / "missing").exists(), "no automatic recovery")
+        _expect(run_job(dataclasses.replace(settings, target=str(path))) == 3, "single-file collision")
+        for item in reserved:
+            item.unlink()
+
+        if os.name == "nt":
+            with guard_source(str(path)):
+                try:
+                    with path.open("r+b"):
+                        raise AssertionError("writer allowed while source guarded")
+                except PermissionError:
+                    pass
+        meta = capture_meta(str(path))
+        os.utime(path, ns=(meta.atime_ns, meta.mtime_ns - 1_000_000_000))
+        if path.stat().st_mtime_ns != meta.mtime_ns:
+            try:
+                safe_refresh(str(path), meta, control, throttle, None, False)
+                raise AssertionError("short timestamp change missed")
+            except VerifyError:
+                pass
+
+        real_read = read_hashed
+
+        def fail_final(name, *args, **kwargs):
+            if name == str(path) and kwargs.get("bypass_cache"):
+                raise OSError("simulated final read failure")
+            return real_read(name, *args, **kwargs)
+
+        for name, failure in (("read_hashed", fail_final), ("restore_meta", OSError("metadata"))):
+            with patch(__name__ + "." + name, side_effect=failure):
+                _expect(run_job(settings) == 2, f"critical stop for {name}")
+            backup = Path(str(path) + BAK_SUFFIX)
+            _expect(backup.read_bytes() == b"original", "backup retained")
+            backup.unlink()
+
+        with patch(__name__ + ".is_reparse_entry", side_effect=PermissionError("scan")):
+            _expect(run_job(settings) == 3, "unreadable scan")
+        (folder / "second").write_bytes(b"second")
+        with patch.object(shutil, "disk_usage", side_effect=[
+                SimpleNamespace(free=value) for value in (10**12, 10**12, 0)]):
+            _expect(run_job(settings) == 5, "partial space failure")
+        path.write_bytes(b"older edit")
+        _set_past(str(path))
+        old_id = path.stat().st_ino
+        _expect(run_job(dataclasses.replace(settings, interval_days=365)) == 0, "old edit")
+        _expect(path.stat().st_ino != old_id, "old edit was due for refresh")
     print("  ok")
 
 
