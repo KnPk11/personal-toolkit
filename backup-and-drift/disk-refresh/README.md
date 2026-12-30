@@ -219,7 +219,7 @@ Bit rot that is already in a file is reported, not repaired. Rewriting would onl
 
 `--state-dir D:\logs\photos-job` stores that job somewhere else. If you put it on the disk you are refreshing, the script warns you.
 
-Exit codes are `0` for success, `1` for refusal or cancellation, `2` for bit rot or critical refresh failure, `3` for file errors, unreadable scan entries or possible recovery files, `4` for a user stop, `5` for insufficient space, `6` for a history, checkpoint or job I/O failure and `7` when remaining files exceed the trial limit. Inspect the reported paths before retrying. A failed checkpoint write can leave an older checkpoint on disk.
+Exit codes are `0` for success, `1` for refusal or cancellation, `2` for bit rot or critical refresh failure, `3` for file errors, unreadable scan entries or possible recovery files, `4` for a user stop, `5` for insufficient space, `6` for a history, checkpoint or job I/O failure and `7` when remaining files exceed the trial limit. Inspect the reported paths before retrying. A failed checkpoint write can leave an older checkpoint on disk; if a hard power cut truncates the final line of `journal.jsonl` (exit code `6`), back up `journal.jsonl` and remove only that incomplete trailing line before resuming.
 
 ## What this is not
 
