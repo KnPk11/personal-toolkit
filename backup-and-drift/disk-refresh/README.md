@@ -40,6 +40,21 @@ Copy this whole folder to the Windows PC. Keep it on the internal disk, not on t
 
 Double-click `Start-Here.cmd` for the questions, or drop a folder onto that file. From a terminal, `py -3 diskrefresh.py` is the better way, because the `.cmd` waits for a key at the end.
 
+## Resume or start fresh
+
+| Launcher action | Command | What happens |
+| --- | --- | --- |
+| 1. Refresh | `refresh` | Continues a compatible unfinished refresh automatically. |
+| 2. Verify | `verify` | Reads every eligible file in the selected scope again and compares saved hashes. |
+| 3. Resume verification | `verify --resume` | Continues an unfinished verification, trusting files completed earlier. |
+| 4. New refresh | `refresh --new-run` | Starts a new pass using the existing hashes and normal refresh interval. |
+
+**Choose 2 for an integrity check.** Fast resume skips completed files when their size and exact modification time match. It cannot detect silent corruption in skipped files. The summary counts files completed earlier separately. Only one unfinished pass is tracked per history. Starting another pass replaces its checkpoint and retains the hash journal.
+
+For 5 GB refresh trials, choose 1 each time. Leave the limit blank to finish everything remaining. A file larger than the limit is deferred whole. Raise or remove the limit when the app reports exit code 7. For forced trials repeat `--force` each time. Use `--new-run` only on the first invocation if you intend to restart.
+
+FileFresh checks the target path, volume serial on Windows (device ID on POSIX) and folder identity. If a different drive reuses the same path, FileFresh stops. Reconnect the original or select a dedicated history on the internal disk for the other drive with `--state-dir`. Keep using that directory for that drive. Cloned serials are possible, so check the connected drive yourself. Older checkpoints without a volume ID retain their hashes but cannot skip files on the first run after upgrade.
+
 ## Hard disk, SSD, or flash
 
 | Media | Default mode | Full rewrite | Default speed limit |
@@ -204,7 +219,7 @@ Bit rot that is already in a file is reported, not repaired. Rewriting would onl
 
 `--state-dir D:\logs\photos-job` stores that job somewhere else. If you put it on the disk you are refreshing, the script warns you.
 
-Exit codes are `0` for success, `1` for refusal or cancellation, `2` for bit rot or critical refresh failure, `3` for file errors, unreadable scan entries or possible recovery files, `4` for a user stop and `5` for insufficient space, even if some files succeeded.
+Exit codes are `0` for success, `1` for refusal or cancellation, `2` for bit rot or critical refresh failure, `3` for file errors, unreadable scan entries or possible recovery files, `4` for a user stop, `5` for insufficient space, `6` for a history, checkpoint or job I/O failure and `7` when remaining files exceed the trial limit. Inspect the reported paths before retrying. A failed checkpoint write can leave an older checkpoint on disk.
 
 ## What this is not
 

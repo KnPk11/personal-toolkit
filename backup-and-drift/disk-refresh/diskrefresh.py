@@ -97,6 +97,7 @@ class Settings:
     interval_days: float = 365.0
     force: bool = False
     new_run: bool = False
+    resume_verify: bool = False
     accept_bitrot: bool = False
     sleep: float | None = None
     max_mbps: float | None = None
@@ -289,19 +290,15 @@ def state_dir_for(root: str, state_dir: str | None = None, base_dir: str | None 
     base = default_state_root() if base_dir is None else base_dir
     target_hash = job_id_for(root)
     suffix = "_" + target_hash
-    if os.path.isdir(base):
-        try:
-            matches = [
-                name
-                for name in os.listdir(base)
-                if (name == target_hash or name.endswith(suffix))
-                and os.path.isdir(os.path.join(base, name))
-            ]
-        except OSError:
-            matches = []
-        if matches:
-            matches.sort()
-            return os.path.join(base, matches[-1])
+    try:
+        names = os.listdir(base)
+    except FileNotFoundError:
+        names = []
+    matches = [name for name in names if name == target_hash or name.endswith(suffix)]
+    if len(matches) > 1:
+        raise HistoryError(f"Multiple histories for {root}. Select one with --state-dir.")
+    if matches:
+        return os.path.join(base, matches[0])
     return os.path.join(base, f"{job_timestamp_prefix()}_{target_hash}")
 
 
@@ -485,11 +482,11 @@ def already_completed_in_campaign(
     settings: Settings,
 ) -> bool:
     """True when an unfinished campaign already completed this unchanged file."""
-    if not campaign_id or settings.force or settings.new_run or not old:
+    if not campaign_id or not old:
         return False
     if old.get("campaign_id") != campaign_id or old.get("status") != "ok" or not old.get("sha256"):
         return False
-    if int(old.get("size", -1)) != item.size or abs(int(old.get("mtime_ns", 0)) - item.mtime_ns) > MTIME_SLOP_NS:
+    if int(old.get("size", -1)) != item.size or int(old.get("mtime_ns", -1)) != item.mtime_ns:
         return False
     if settings.mode == "verify":
         return old.get("action") in ("refreshed", "fresh", "verified")
@@ -1607,10 +1604,8 @@ def check_pre_swap(path: str, meta: Meta, tmp: str, prepared: Meta, bak: str) ->
     check_source(path, meta)
 
 
-def stable_file_ids(path: str) -> bool:
-    """Use strict identity checks unless Windows explicitly identifies a FAT volume."""
-    if os.name != "nt":
-        return True
+def windows_volume(path: str) -> tuple[str, int]:
+    """Read filesystem name and volume serial from the actual target handle."""
     api = win32()
     kernel32 = api["kernel32"]
     ctypes = api["ctypes"]
@@ -1624,15 +1619,21 @@ def stable_file_ids(path: str) -> bool:
         None,
     )
     if handle == api["INVALID_HANDLE"]:
-        return True
+        return "", 0
     try:
         name = ctypes.create_unicode_buffer(64)
+        serial = api["wintypes"].DWORD()
         ok = kernel32.GetVolumeInformationByHandleW(
-            handle, None, 0, None, None, None, name, len(name)
+            handle, None, 0, ctypes.byref(serial), None, None, name, len(name)
         )
-        return not ok or name.value.upper() not in {"FAT", "FAT32", "EXFAT"}
+        return (name.value.upper(), serial.value) if ok else ("", 0)
     finally:
         kernel32.CloseHandle(handle)
+
+
+def stable_file_ids(path: str) -> bool:
+    """Use strict identity checks unless Windows explicitly identifies a FAT volume."""
+    return os.name != "nt" or windows_volume(path)[0] not in {"FAT", "FAT32", "EXFAT"}
 
 
 def created_file_meta(path: str, opened: os.stat_result, stable_ids: bool = True) -> Meta:
@@ -1899,17 +1900,19 @@ def atomic_json(path: str, payload: dict) -> None:
 
 def load_state(path: str) -> dict[str, dict]:
     state: dict[str, dict] = {}
-    if not os.path.exists(path):
+    try:
+        handle = open(path, "r", encoding="utf-8")
+    except FileNotFoundError:
         return state
-    with open(path, "r", encoding="utf-8") as handle:
+    with handle:
         for line in handle:
             line = line.strip()
             if not line:
                 continue
             try:
                 entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+            except json.JSONDecodeError as exc:
+                raise HistoryError(f"Unreadable journal entry in {path}. Inspect the journal before continuing.") from exc
             rel = entry.get("path")
             if rel and entry.get("status") == "ok" and entry.get("sha256"):
                 state[rel] = entry
@@ -2189,7 +2192,27 @@ def effective_speeds(settings: Settings) -> tuple[float, float | None, float]:
     return float(sleep or 0), max_mbps, float(cool or 0)
 
 
+class HistoryError(CriticalError):
+    """Do not proceed without trustworthy history or a writable checkpoint."""
+
+
+def target_identity(root: str) -> tuple[int, int]:
+    # A directory ID also detects a different
+    # archive at the same path. A single file's ID changes during replacement.
+    st = os.stat(fs_path(root))
+    volume = windows_volume(root)[1] if os.name == "nt" else st.st_dev
+    return volume, st.st_ino if stat.S_ISDIR(st.st_mode) else 0
+
+
 def run_job(settings: Settings) -> int:
+    try:
+        return _run_job(settings)
+    except (HistoryError, OSError, UnicodeError) as exc:
+        print(f"FileFresh stopped: {exc}")
+        return 6
+
+
+def _run_job(settings: Settings) -> int:
     if settings.media not in PRESETS:
         print(f"Unknown media {settings.media!r}. Use hdd, ssd, or flash.")
         return 1
@@ -2199,6 +2222,12 @@ def run_job(settings: Settings) -> int:
         or settings.max_mbps < 0
     ):
         print("Speed cap (--max-mbps) must be a positive number in MB/s, or 0 for uncapped.")
+        return 1
+    if settings.max_files is not None and settings.max_files < 1:
+        print("The file limit must be positive.")
+        return 1
+    if settings.max_gb is not None and not (1 <= settings.max_gb * 1024 ** 3 < float("inf")):
+        print("The trial limit must be a finite positive size of at least one byte.")
         return 1
     if settings.rest_every is not None and (
         settings.rest_every != settings.rest_every
@@ -2266,15 +2295,19 @@ def run_job(settings: Settings) -> int:
         state = load_state(journal_path)
         log.line("FileFresh", console=True)
         log.line(f"Target: {root}", console=True)
-        items, leftovers, scan_counts = scan(root, settings, log)
+        identity = target_identity(root)
+        previous = load_resumable_campaign(settings, root, state_dir, identity, log)
+        items, leftovers, scan_counts = scan(root, dataclasses.replace(settings, state_dir=state_dir), log)
         code, items = preflight_and_maybe_stop(
-            settings, root, state_dir, pause_path, items, leftovers, scan_counts, state, log
+            settings, root, state_dir, pause_path, items, leftovers, scan_counts, state, log, previous
         )
         if code is not None:
             return code
         if settings.dry_run:
             return 0
 
+        if target_identity(root) != identity:
+            raise HistoryError("Target changed during preflight. Check the drive and folder.")
         directory = root if os.path.isdir(root) else os.path.dirname(root)
         if settings.mode == "refresh":
             problem = probe_writable(directory)
@@ -2289,7 +2322,7 @@ def run_job(settings: Settings) -> int:
                 "The default log folder is .diskrefresh/jobs next to this script. Pass --state-dir to put it somewhere else."
             )
 
-        campaign = begin_campaign(settings, root, state_dir, items, state, log)
+        campaign = begin_campaign(settings, root, state_dir, items, state, log, previous, identity)
         control.install()
         set_console_title("FileFresh - " + root)
         if settings.mode == "refresh" and not settings.allow_sleep:
@@ -2331,10 +2364,12 @@ def run_job(settings: Settings) -> int:
             )
             log.line(
                 f"Checkpoint saved: {cp} ({human_bytes(db)} / {human_bytes(tb)}). "
-                "Run the same command to continue.",
+                + continuation_hint(settings),
                 console=True,
             )
         return 4
+    except HistoryError:
+        raise
     except CriticalError as exc:
         log.error(str(exc))
         if campaign is not None:
@@ -2373,6 +2408,7 @@ def preflight_and_maybe_stop(
     scan_counts: collections.Counter,
     state: dict,
     log: Logger,
+    resumable: dict | None,
 ) -> tuple[int | None, list[Planned]]:
     sleep_s, max_mbps, cool = effective_speeds(settings)
     total = sum(item.size for item in items)
@@ -2441,11 +2477,12 @@ def preflight_and_maybe_stop(
     if state:
         noun = "file" if len(state) == 1 else "files"
         log.line(f"On record:  {len(state)} {noun} with a saved hash", console=True)
-    resumable = load_resumable_campaign(settings, root, state_dir)
     if resumable:
         done_f, total_f, done_b, total_b, pct = campaign_progress(
             items, state, str(resumable.get("campaign_id", "")), settings
         )
+        if done_f:
+            log.warn("Fast resume skips previously completed files without reading them. Use fresh verify to check all bytes.")
         saved_at = resumable.get("checkpoint") or resumable.get("updated") or "previous session"
         log.line(
             f"Resume:     {pct:.1f}% done ({done_f}/{total_f} files, "
@@ -2519,21 +2556,36 @@ def preflight_and_maybe_stop(
     return None, items
 
 
-def load_resumable_campaign(settings: Settings, root: str, state_dir: str) -> dict | None:
-    if settings.new_run or settings.force:
-        return None
+def load_resumable_campaign(
+    settings: Settings, root: str, state_dir: str, identity: tuple[int, int], log: Logger
+) -> dict | None:
     path = os.path.join(state_dir, "job.json")
-    if not os.path.exists(path):
-        return None
     try:
         with open(path, "r", encoding="utf-8") as handle:
             previous = json.load(handle)
-    except (OSError, json.JSONDecodeError):
+    except FileNotFoundError:
         return None
-    same_target = os.path.normcase(previous.get("target", "")) == os.path.normcase(root)
-    prev_mode = previous.get("mode")
-    same_mode = prev_mode is None or prev_mode == settings.mode
-    if previous.get("finished") is False and same_target and same_mode and previous.get("campaign_id"):
+    except json.JSONDecodeError as exc:
+        raise HistoryError(f"Invalid checkpoint: {path}") from exc
+    if not isinstance(previous, dict) or not isinstance(previous.get("target"), str):
+        raise HistoryError(f"Missing target in {path}")
+    volume, directory = identity
+    if os.path.normcase(previous["target"]) != os.path.normcase(root):
+        raise HistoryError(f"History belongs to a different target. Use a separate --state-dir. See {path}")
+    if previous.get("volume") and not volume:
+        raise HistoryError("Cannot identify the current volume. Reconnect the drive before continuing.")
+    if previous.get("volume") and previous["volume"] != volume:
+        raise HistoryError(f"Volume mismatch for {root}. Reconnect the original drive or use a separate --state-dir.")
+    if not volume or not previous.get("volume"):
+        log.warn("Volume identity unavailable in this job or checkpoint. Keeping recorded hashes, disabling fast resume.")
+        return None
+    if previous.get("directory") != directory or (not directory and os.path.isdir(root)):
+        log.warn("Target folder identity changed. Checking files against the journal from the beginning.")
+        return None
+    if settings.new_run or (settings.mode == "verify" and not settings.resume_verify):
+        return None
+    if (previous.get("finished") is False and previous.get("campaign_id")
+            and previous.get("mode") == settings.mode and previous.get("force") == settings.force):
         return previous
     return None
 
@@ -2564,8 +2616,8 @@ def save_campaign_checkpoint(
     campaign["updated"] = now_iso()
     try:
         atomic_json(os.path.join(state_dir, "job.json"), campaign)
-    except OSError:
-        pass
+    except OSError as exc:
+        raise HistoryError(f"Checkpoint NOT saved in {state_dir}. Check free space and permissions. {exc}") from exc
     return done_files, total_files, done_bytes, total_bytes, pct, checkpoint
 
 
@@ -2576,12 +2628,16 @@ def begin_campaign(
     items: list[Planned],
     state: dict,
     log: Logger,
+    previous: dict | None,
+    identity: tuple[int, int],
 ) -> dict:
-    previous = load_resumable_campaign(settings, root, state_dir)
     resume = previous is not None
     campaign_id = previous["campaign_id"] if previous else uuid.uuid4().hex
     payload = {
         "target": root,
+        "volume": identity[0],
+        "directory": identity[1],
+        "force": settings.force,
         "campaign_id": campaign_id,
         "run_id": uuid.uuid4().hex,
         "finished": False,
@@ -2619,10 +2675,6 @@ def finish_campaign(
     _df, _tf, _db, _tb, _pct, checkpoint = save_campaign_checkpoint(
         state_dir, campaign, items, state, settings, finished=finished
     )
-    try:
-        atomic_json(os.path.join(state_dir, "job.json"), campaign)
-    except OSError as exc:
-        log.warn(f"Could not update job.json: {exc}")
     write_list(os.path.join(state_dir, "bitrot.txt"), totals["bitrot_paths"])
     write_list(os.path.join(state_dir, "errors.txt"), totals["error_paths"])
     summary = render_summary(settings, totals, finished, checkpoint=checkpoint)
@@ -2642,6 +2694,8 @@ def finish_campaign(
         return 4
     if settings.mode == "refresh" and totals["space_skips"]:
         return 5
+    if totals["deferred"] and not totals["stopped_early"]:
+        return 7
     return 0
 
 
@@ -2652,6 +2706,12 @@ def write_list(path: str, rows: list[str]) -> None:
                 handle.write("\n".join(rows) + "\n")
     except OSError:
         pass
+
+
+def continuation_hint(settings: Settings) -> str:
+    if settings.mode == "verify":
+        return "Choose resume verification (--resume) to continue, or verify again to recheck all files."
+    return "Run refresh again without --new-run to continue."
 
 
 def render_summary(settings: Settings, totals: dict, finished: bool, checkpoint: str = "") -> str:
@@ -2665,10 +2725,10 @@ def render_summary(settings: Settings, totals: dict, finished: bool, checkpoint:
     ]
     if totals.get("resumed", 0):
         lines.append(
-            f"  resumed from checkpoint: {totals['resumed']} ({human_bytes(totals.get('resumed_bytes', 0))})"
+            f"  completed earlier (not reread): {totals['resumed']} ({human_bytes(totals.get('resumed_bytes', 0))})"
         )
     lines.extend([
-        f"  verified on record: {totals['verified']}{verified_suffix}",
+        f"  verified this session: {totals['verified']}{verified_suffix}",
         f"  bit rot: {totals['bitrot']}",
         f"  read/write errors: {totals['errors']}",
         f"  skipped, not enough free space: {totals['space_skips']}",
@@ -2713,8 +2773,10 @@ def render_summary(settings: Settings, totals: dict, finished: bool, checkpoint:
         lines.append("  This pass walked the whole file list.")
     elif totals["errors"] or totals["bitrot"] or totals["space_skips"]:
         lines.append("  Incomplete pass. Review the errors and skipped files before retrying.")
+    elif totals["deferred"] and not totals["stopped_early"]:
+        lines.append(f"  {totals['deferred']} files exceed the trial limit. Raise or remove --max-gb to continue.")
     elif checkpoint:
-        lines.append(f"  Checkpoint saved: {checkpoint}. Run the same command again to continue.")
+        lines.append(f"  Checkpoint saved: {checkpoint}. " + continuation_hint(settings))
     else:
         lines.append("  This pass stopped early. Run the same command again to continue.")
     return "\n".join(lines)
@@ -2767,13 +2829,15 @@ def run_files(
             start_at = settings.start_at
     cid = str(campaign.get("campaign_id", ""))
     resumed_rels: set[str] = set()
-    if campaign.get("resumed") and cid and not settings.force:
+    if campaign.get("resumed") and cid:
         for item in items:
             if already_completed_in_campaign(item, state.get(item.rel), cid, settings):
                 resumed_rels.add(item.rel)
     total_bytes = sum(item.size for item in items)
     initial_done_bytes = sum(item.size for item in items if item.rel in resumed_rels)
-    done_bytes = 0
+    done_bytes = initial_done_bytes
+    totals["resumed"] = len(resumed_rels)
+    totals["resumed_bytes"] = initial_done_bytes
     budget = 0
     handled = 0
     max_bytes = None if settings.max_gb is None else int(settings.max_gb * 1024 ** 3)
@@ -2868,9 +2932,6 @@ def run_files(
 
     for item in items:
         if item.rel in resumed_rels:
-            done_bytes += item.size
-            totals["resumed"] += 1
-            totals["resumed_bytes"] += item.size
             continue
         if control.pause_requested or control.pause_file_active():
             pause_started = time.monotonic()
@@ -2897,7 +2958,6 @@ def run_files(
             )
             totals["deferred"] += 1
             totals["other"] += 1
-            done_bytes += item.size
             continue
         if max_bytes is not None and budget > 0 and budget + item.size > max_bytes:
             log.line(
@@ -3304,7 +3364,11 @@ def process_one(
                     f"In-place refresh failed on {rel}: {exc}. Stopping so the disk is not written further."
                 ) from exc
             return "error"
-        remember(journal, state, campaign, rel, "refreshed", "ok", digest, size, meta.mtime_ns, now_iso(), detail)
+        if not preserve:
+            # Resume compares the next scan with the time left on disk.
+            item.mtime_ns = io_lstat(path).st_mtime_ns
+        remember(journal, state, campaign, rel, "refreshed", "ok", digest, size,
+                 meta.mtime_ns if preserve else item.mtime_ns, now_iso(), detail)
         log.line(f"refreshed  {human_bytes(size):>10}{_file_rate()}  {rel}", console=settings.verbose)
         outcome = "rewritten"
         return outcome
@@ -3410,13 +3474,16 @@ def build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help="Do not put creation and modified times back. Backup tools will see every file as new.",
         )
+        restart = command.add_mutually_exclusive_group()
+        restart.add_argument("--new-run", action="store_true", help="Start from the beginning, keeping saved hashes")
+        if not refreshing:
+            restart.add_argument("--resume", action="store_true", help="Skip previous verification results with matching size and exact mtime")
         if refreshing:
             command.add_argument("--in-place", action="store_true", help="Rewrite inside each file. No second copy, no extra free space.")
             command.add_argument("--i-accept-risk", action="store_true", help="Required with --in-place --yes")
             command.add_argument("--rewrite", action="store_true", help="Allow a rewrite on an SSD or flash drive")
             command.add_argument("--interval-days", type=float, default=365, help="Skip files refreshed more recently than this. Default 365. 0 rewrites every run.")
             command.add_argument("--force", action="store_true", help="Rewrite even if the file was refreshed recently")
-            command.add_argument("--new-run", action="store_true", help="Do not resume an interrupted run")
             command.add_argument("--accept-bitrot", action="store_true", help="Record changed bytes that still have the old timestamp, and do not rewrite them")
             command.add_argument("--quick", action="store_true", help="Skip final readback if the replacement write time is unchanged (ignored on FAT/exFAT)")
             command.add_argument(
@@ -3466,6 +3533,7 @@ def settings_from_args(args, mode: str) -> Settings:
         interval_days=getattr(args, "interval_days", 365.0),
         force=getattr(args, "force", False),
         new_run=getattr(args, "new_run", False),
+        resume_verify=getattr(args, "resume", False),
         accept_bitrot=getattr(args, "accept_bitrot", False),
         sleep=args.sleep,
         max_mbps=args.max_mbps,
@@ -3523,11 +3591,16 @@ def interactive() -> int:
     else:
         print("  1  refresh  full rewrite and verify (refreshes old NAND charge; uses write wear)")
         print(f"  2  verify   read and check hashes only (default for {media})")
+    print("  3  resume verification  skip previously checked files with matching size and time")
+    print("  4  new refresh  start from the beginning, keeping recorded hashes")
     try:
         action = (input(f"Choice [{default_action}]: ").strip() or default_action).lower()
     except EOFError:
         return 1
-    mode = "verify" if action in ("2", "v", "verify") else "refresh"
+    if action not in ("1", "2", "3", "4", "r", "refresh", "v", "verify"):
+        print("Unknown action. Cancelled.")
+        return 1
+    mode = "verify" if action in ("2", "3", "v", "verify") else "refresh"
     rewrite = False
     if mode == "refresh" and media in ("ssd", "flash"):
         print()
@@ -3579,6 +3652,8 @@ def interactive() -> int:
     settings = Settings(
         target=raw,
         mode=mode,
+        resume_verify=action == "3",
+        new_run=action == "4",
         media=media,
         rewrite=rewrite,
         max_mbps=max_mbps,
@@ -3713,6 +3788,7 @@ def self_test() -> int:
         _test_hands_off()
         _test_campaign()
         _test_budget()
+        _test_resume_safety()
         _test_faults()
         _test_swap_races()
         _test_fat_races()
@@ -4265,6 +4341,82 @@ def _test_campaign() -> None:
     print("  ok")
 
 
+def _test_resume_safety() -> None:
+    from pathlib import Path
+    from unittest.mock import patch
+    import contextlib
+    import io
+
+    print("  checkpoint identity, integrity, persistence and progress")
+    with tempfile.TemporaryDirectory(prefix="filefresh-history-") as base:
+        folder = Path(base) / "archive"
+        folder.mkdir()
+        first = folder / "a"
+        second = folder / "b"
+        first.write_bytes(b"good")
+        second.write_bytes(b"next")
+        state = Path(base) / "state"
+        job = state / "job.json"
+        verify = _quiet(target=str(folder), mode="verify", state_dir=str(state), max_files=1)
+        _expect(run_job(verify) == 0, "first partial verify")
+        checkpoint = job.read_bytes()
+        volume, directory = target_identity(str(folder))
+        fast = dataclasses.replace(verify, resume_verify=True, max_files=None)
+        with patch(__name__ + ".target_identity", return_value=(volume + 1, directory)):
+            _expect(run_job(fast) == 6 and job.read_bytes() == checkpoint, "different volume refused")
+
+        stamp = first.stat().st_mtime_ns
+        first.write_bytes(b"evil")
+        os.utime(first, ns=(stamp, stamp))
+        _expect(run_job(verify) == 2, "fresh verify detects unchanged timestamp corruption")
+        first.write_bytes(b"good")
+        _expect(run_job(verify) == 0, "new verify checkpoint")
+        stamp = first.stat().st_mtime_ns + 1_000_000_000
+        first.write_bytes(b"evil")
+        os.utime(first, ns=(stamp, stamp))
+        _expect(run_job(fast) == 2, "one-second edit must not fast-forward")
+
+        first.write_bytes(b"good")
+        _expect(run_job(verify) == 0, "folder identity checkpoint")
+        folder.rename(Path(base) / "previous")
+        folder.mkdir()
+        first.write_bytes(b"evil")
+        stamp = (Path(base) / "previous" / "a").stat().st_mtime_ns
+        os.utime(first, ns=(stamp, stamp))
+        _expect(run_job(fast) == 2, "different folder must not fast-forward")
+        first.write_bytes(b"good")
+        second.write_bytes(b"next")
+        _expect(run_job(verify) == 0 and run_job(fast) == 0, "explicit verify resume")
+        _expect(json.loads(job.read_bytes())["totals"]["resumed"] == 1, "one verified file skipped")
+
+        forced = dataclasses.replace(verify, mode="refresh", force=True, preserve_times=False)
+        _set_past(str(first))
+        _expect(run_job(forced) == 0, "forced trial")
+        _expect(json.loads(job.read_bytes())["percent"] == 50, "forced run progress")
+        with patch(__name__ + ".read_hashed_retry", wraps=read_hashed_retry) as reads:
+            _expect(run_job(forced) == 0, "forced resume")
+            _expect([call.args[0] for call in reads.call_args_list] == [str(second)], "force advances")
+        _expect(run_job(dataclasses.replace(forced, new_run=True)) == 0, "restart")
+        _expect(json.loads(job.read_bytes())["percent"] == 50, "new run progress")
+        with patch(__name__ + ".default_state_root", return_value=str(state)), \
+                patch.object(os, "listdir", side_effect=PermissionError("cannot list jobs")):
+            _expect(run_job(dataclasses.replace(verify, state_dir=None)) == 6, "lookup failure stops")
+        output = io.StringIO()
+        with patch(__name__ + ".atomic_json", side_effect=OSError("checkpoint failure")), \
+                contextlib.redirect_stdout(output):
+            _expect(run_job(verify) == 6, "checkpoint failure stops")
+        _expect("Checkpoint saved" not in output.getvalue(), "no false success")
+        before = json.loads(job.read_bytes())
+        before.pop("volume")
+        job.write_text(json.dumps(before), encoding="utf-8")
+        with patch(__name__ + ".read_hashed_retry", wraps=read_hashed_retry) as reads:
+            _expect(run_job(forced) == 0, "legacy upgrade")
+            _expect(reads.call_args.args[0] == str(first), "unbound checkpoint must not skip")
+        with patch(__name__ + ".target_identity", return_value=(0, directory)):
+            _expect(run_job(forced) == 6, "missing volume identity refused")
+    print("  ok")
+
+
 def _test_budget() -> None:
     print("  a trial cap stops on size and still resumes")
     folder = tempfile.mkdtemp(prefix="filefresh-cap-")
@@ -4278,7 +4430,9 @@ def _test_budget() -> None:
         small_ino = os.stat(small).st_ino
         # 1000 bytes is enough for small.bin and not for big.bin.
         code = run_job(_quiet(target=folder, state_dir=state, interval_days=0, max_gb=1000 / (1024 ** 3)))
-        _expect(code == 0, f"cap exit {code}")
+        _expect(code == 7, f"oversized files require a larger cap: {code}")
+        with open(os.path.join(state, "summary.txt"), encoding="utf-8") as summary:
+            _expect("Raise or remove --max-gb" in summary.read(), "trial limit guidance")
         _expect(os.stat(big).st_ino == big_ino, "oversized file was refreshed during the trial")
         _expect(os.stat(small).st_ino != small_ino, "small file was not refreshed during the trial")
         _expect(open(small, "rb").read() == b"S" * 100, "small bytes")
@@ -4539,7 +4693,7 @@ def _test_safety() -> None:
             _expect(code == 3, "possible recovery files reported")
             _expect(all(item.read_bytes() == b"keep" for item in reserved), "collision preserved")
             _expect(not (folder / "missing").exists(), "no automatic recovery")
-        _expect(run_job(dataclasses.replace(settings, target=str(path))) == 3, "single-file collision")
+        _expect(run_job(dataclasses.replace(settings, target=str(path), state_dir=state + "-single")) == 3, "single-file collision")
         for item in reserved:
             item.unlink()
 
@@ -4692,7 +4846,7 @@ def _test_safety() -> None:
                     code = run_job(
                         dataclasses.replace(
                             settings,
-                            target=str(ads_file),
+                            target=str(ads_file), state_dir=state + "-ads",
                             quick=quick_mode,
                             interval_days=0,
                         )
@@ -4743,7 +4897,7 @@ def _test_safety() -> None:
             code = run_job(
                 dataclasses.replace(
                     settings,
-                    target=str(fat_file),
+                    target=str(fat_file), state_dir=state + "-fat",
                     quick=True,
                     interval_days=0,
                 )
@@ -4764,7 +4918,7 @@ def _test_safety() -> None:
             code = run_job(
                 dataclasses.replace(
                     settings,
-                    target=str(fat_file),
+                    target=str(fat_file), state_dir=state + "-fat",
                     interval_days=0,
                 )
             )
@@ -4844,6 +4998,9 @@ def main(argv: list[str] | None = None) -> int:
     configure_stdio()
     try:
         return dispatch(list(sys.argv[1:] if argv is None else argv))
+    except HistoryError as exc:
+        print(exc)
+        return 6
     except KeyboardInterrupt:
         print("\nStopped.")
         return 4
