@@ -99,9 +99,10 @@ If a large transfer suddenly runs much slower than the ones before it, the scrip
 
 ```
 py -3 diskrefresh.py refresh "D:\MyArchive" --media hdd --max-mbps 30 --sleep 0.5 --cool-down 20
+py -3 diskrefresh.py refresh "E:\USB" --media flash --rewrite --max-mbps 0 --rest-every 2m --rest-for 30s
 ```
 
-`--sleep` is a fixed wait after every file. `--max-mbps` sets a read/write speed cap in MB/s on any media (pass `--max-mbps 0` to remove the default `40 MB/s` cap on `flash`; the interactive menu also asks for a custom MB/s limit or `0` for uncapped). `--no-adapt` turns the automatic rest off. `--background` drops Windows disk priority so the PC stays usable. The default is already a lower process priority. `--foreground` leaves it normal.
+`--sleep` is a fixed wait after every file. `--max-mbps` sets a read/write speed cap in MB/s on any media (pass `--max-mbps 0` to remove the default `40 MB/s` cap on `flash`; the interactive menu also asks for a custom MB/s limit or `0` for uncapped). `--rest-every` (e.g. `120` or `2m`) automatically pauses active I/O at safe chunk/file boundaries for `--rest-for` (default `30s`, or `manual` to wait until you press `C`/Enter; press `C` during a timed rest to skip it early) as a burst-and-cool alternative to continuous speed throttling. `--no-adapt` turns the automatic stall rest off. `--background` drops Windows disk priority so the PC stays usable. The default is already a lower process priority. `--foreground` leaves it normal.
 
 The script asks Windows not to sleep while a refresh is running. The screen can still turn off. `--allow-sleep` disables that.
 

@@ -101,6 +101,9 @@ class Settings:
     sleep: float | None = None
     max_mbps: float | None = None
     cool_down: float | None = None
+    rest_every: float | None = None
+    rest_for: float | None = None
+    rest_manual: bool = False
     adapt: bool = True
     max_gb: float | None = None
     max_files: int | None = None
@@ -666,6 +669,14 @@ class Control:
         self.continue_now = False
         self.phase = "idle"
         self.io_op = ""
+        self.allow_midfile_rest = True
+        self.rest_every: float | None = None
+        self.rest_for: float = 30.0
+        self.rest_manual: bool = False
+        self.next_rest_at: float | None = None
+        self.rested_seconds: float = 0.0
+        self.on_rest_tick = None
+        self.on_rest_done = None
         self._announced = False
         self._old_term = None
         self._prev_int = None
@@ -763,7 +774,9 @@ class Control:
                 self.request_pause()
             elif low == "q":
                 self.quit_now = True
-            elif key in ("c", "C", "\r", "\n") and (self.paused or self.pause_requested):
+            elif key in ("c", "C", "\r", "\n") and (
+                self.paused or self.pause_requested or self.phase == "cooldown"
+            ):
                 self.continue_now = True
         if self.pause_file_active() and not self.pause_requested and not self.paused:
             self.request_pause()
@@ -806,6 +819,85 @@ class Control:
             if self.quit_now or self.pause_requested:
                 return
             time.sleep(min(0.5, left))
+
+    def configure_rest(
+        self,
+        rest_every: float | None,
+        rest_for: float | None = None,
+        rest_manual: bool = False,
+        now: float | None = None,
+    ) -> None:
+        if rest_every is None or rest_every <= 0:
+            self.rest_every = None
+            self.next_rest_at = None
+            return
+        t = time.monotonic() if now is None else now
+        self.rest_every = float(rest_every)
+        self.rest_for = 30.0 if rest_for is None else float(rest_for)
+        self.rest_manual = bool(rest_manual)
+        self.next_rest_at = t + self.rest_every
+
+    def bump_rest_timer(self, paused_for: float, now: float | None = None) -> None:
+        if not self.rest_every or self.next_rest_at is None or paused_for <= 0:
+            return
+        t = time.monotonic() if now is None else now
+        if not self.rest_manual and paused_for >= self.rest_for:
+            self.next_rest_at = t + self.rest_every
+        else:
+            self.next_rest_at += paused_for
+
+    def rest_due(self, *, midfile: bool = False, now: float | None = None) -> bool:
+        if not self.rest_every or self.next_rest_at is None:
+            return False
+        if midfile and not self.allow_midfile_rest:
+            return False
+        if self.phase in ("replace", "inplace"):
+            return False
+        t = time.monotonic() if now is None else now
+        return t >= self.next_rest_at
+
+    def rest_if_due(self, *, midfile: bool = False, flush_fn=None) -> float:
+        if not self.rest_due(midfile=midfile):
+            return 0.0
+        if flush_fn is not None:
+            flush_fn()
+        prev_phase = self.phase
+        rest_started = time.monotonic()
+        try:
+            if self.rest_manual:
+                self.note(f"\nScheduled pause after {human_seconds(self.rest_every or 0)} of activity.")
+                self.pause_requested = True
+                self._announced = True
+                self.wait_if_paused()
+            else:
+                self.phase = "cooldown"
+                self.continue_now = False
+                end = rest_started + max(0.0, self.rest_for)
+                while True:
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        break
+                    if self.on_rest_tick is not None:
+                        self.on_rest_tick(left)
+                    self.poll()
+                    if self.quit_now:
+                        raise UserQuit("Stopped during scheduled rest.")
+                    if self.continue_now:
+                        self.continue_now = False
+                        break
+                    if self.pause_requested or self.pause_file_active():
+                        self.wait_if_paused()
+                        break
+                    time.sleep(min(0.25, left))
+        finally:
+            self.phase = prev_phase
+            slept = max(0.0, time.monotonic() - rest_started)
+            self.rested_seconds += slept
+            if self.rest_every:
+                self.next_rest_at = time.monotonic() + self.rest_every
+            if self.on_rest_done is not None:
+                self.on_rest_done(slept)
+        return slept
 
 
 class Throttle:
@@ -1277,6 +1369,7 @@ def _read_hashed_unbuffered_win32(
             # ReadFile from an unaligned file pointer under FILE_FLAG_NO_BUFFERING.
             if nread < CHUNK:
                 break
+            control.rest_if_due(midfile=True)
     finally:
         kernel32.VirtualFree(buf, 0, MEM_RELEASE)
         kernel32.CloseHandle(handle)
@@ -1314,6 +1407,7 @@ def read_hashed(
             throttle.account(len(chunk))
             if on_bytes:
                 on_bytes(len(chunk))
+            control.rest_if_due(midfile=True)
         if bypass_cache and os.name != "nt":
             _drop_posix_cache(fd)
     return hasher.hexdigest(), total
@@ -1385,6 +1479,7 @@ def copy_flash(src: str, dest, size: int, control: Control, throttle: Throttle,
                 throttle.account(n)
                 if on_bytes:
                     on_bytes(n)
+                control.rest_if_due(midfile=True)
 
             control.io_op = "W"
             if on_bytes:
@@ -1415,6 +1510,11 @@ def copy_flash(src: str, dest, size: int, control: Control, throttle: Throttle,
                         throttle.next_time = time.monotonic()
                     sample_bytes = 0
                     write_seconds = 0.0
+                if offset + n < length or total < size:
+                    control.rest_if_due(
+                        midfile=True,
+                        flush_fn=(lambda: (dest.flush(), os.fsync(dest.fileno()))) if offset + n < length else None,
+                    )
         if source.read(1):
             raise VerifyError("Source grew during copy. Original left alone.")
     if os.name != "nt":
@@ -1446,6 +1546,14 @@ def copy_hashed(src: str, dest, control: Control, throttle: Throttle, on_bytes=N
                 if on_bytes:
                     on_bytes(unflushed)
                 unflushed = 0
+            if control.rest_due(midfile=True):
+                if unflushed:
+                    dest.flush()
+                    os.fsync(dest.fileno())
+                    if on_bytes:
+                        on_bytes(unflushed)
+                    unflushed = 0
+                control.rest_if_due(midfile=True)
         dest.flush()
         os.fsync(dest.fileno())
         if unflushed and on_bytes:
@@ -1615,6 +1723,7 @@ def safe_refresh(
             prepared = cleanup
             check_pre_swap(path, meta, tmp, prepared, bak)
             control.phase = "replace"
+            control.allow_midfile_rest = False
             clear_readonly(path, meta)
             # Once a swap is attempted, preserve both names unless we can
             # demonstrate that the original and our copy are still in place.
@@ -1704,6 +1813,7 @@ def safe_refresh(
     finally:
         control.phase = "idle"
         control.io_op = ""
+        control.allow_midfile_rest = True
         if cleanup is not None and not stable_ids:
             control.note(f"Temporary file left for inspection: {tmp}")
         elif cleanup is not None:
@@ -1967,6 +2077,86 @@ def confirm(prompt: str, accept: set[str] | None = None) -> str:
     return ""
 
 
+def parse_duration(text: str | float | int | None) -> float | None:
+    """Parse a positive duration in seconds (supports s/m/h suffixes), or 0/off/none -> None."""
+    if text is None:
+        return None
+    if isinstance(text, (int, float)):
+        val = float(text)
+        if val != val or val in (float("inf"), float("-inf")) or val < 0:
+            raise ValueError("invalid duration")
+        return None if val == 0 else val
+    cleaned = str(text).strip().lower()
+    if not cleaned or cleaned in ("0", "none", "off", "no"):
+        return None
+    mult = 1.0
+    for suffix, factor in (
+        ("hours", 3600.0),
+        ("hour", 3600.0),
+        ("hrs", 3600.0),
+        ("hr", 3600.0),
+        ("h", 3600.0),
+        ("minutes", 60.0),
+        ("minute", 60.0),
+        ("mins", 60.0),
+        ("min", 60.0),
+        ("m", 60.0),
+        ("seconds", 1.0),
+        ("second", 1.0),
+        ("secs", 1.0),
+        ("sec", 1.0),
+        ("s", 1.0),
+    ):
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)].strip()
+            mult = factor
+            break
+    val = float(cleaned) * mult
+    if val != val or val in (float("inf"), float("-inf")) or val < 0:
+        raise ValueError("invalid duration")
+    return None if val == 0 else val
+
+
+def parse_rest_for(text: str | float | int | None) -> tuple[float | None, bool]:
+    """Parse --rest-for into (seconds, manual_wait)."""
+    if text is None:
+        return None, False
+    if isinstance(text, str) and text.strip().lower() in ("manual", "wait", "key", "prompt", "pause"):
+        return None, True
+    seconds = parse_duration(text)
+    if seconds is None:
+        raise ValueError("rest duration must be positive or 'manual'")
+    return seconds, False
+
+
+def parse_interactive_rest(text: str) -> tuple[float | None, float | None, bool]:
+    """Parse interactive periodic-rest input like '', '2m', '2m/30s', '120 45', or '2m/manual'."""
+    cleaned = text.strip()
+    if not cleaned or cleaned.lower() in ("0", "none", "off", "no"):
+        return None, None, False
+    for sep in ("/", ":", ","):
+        if sep in cleaned:
+            left, right = cleaned.split(sep, 1)
+            every = parse_duration(left)
+            if every is None:
+                return None, None, False
+            r_for, manual = parse_rest_for(right)
+            return every, r_for, manual
+    parts = cleaned.split()
+    if len(parts) == 2:
+        try:
+            every = parse_duration(parts[0])
+            if every is not None:
+                r_for, manual = parse_rest_for(parts[1])
+                return every, r_for, manual
+        except ValueError:
+            pass
+    every = parse_duration(cleaned)
+    if every is None:
+        return None, None, False
+    return every, 30.0, False
+
+
 def parse_speed_cap(text: str) -> float | None:
     """Parse an interactive speed-cap input into Settings.max_mbps.
 
@@ -2009,6 +2199,23 @@ def run_job(settings: Settings) -> int:
         or settings.max_mbps < 0
     ):
         print("Speed cap (--max-mbps) must be a positive number in MB/s, or 0 for uncapped.")
+        return 1
+    if settings.rest_every is not None and (
+        settings.rest_every != settings.rest_every
+        or settings.rest_every in (float("inf"), float("-inf"))
+        or settings.rest_every <= 0
+    ):
+        print("Periodic rest interval (--rest-every) must be a positive duration (e.g. 120 or 2m).")
+        return 1
+    if (settings.rest_for is not None or settings.rest_manual) and not settings.rest_every:
+        print("Pass --rest-every together with --rest-for (for example: --rest-every 2m --rest-for 30s).")
+        return 1
+    if settings.rest_for is not None and (
+        settings.rest_for != settings.rest_for
+        or settings.rest_for in (float("inf"), float("-inf"))
+        or settings.rest_for <= 0
+    ):
+        print("Rest duration (--rest-for) must be a positive duration (e.g. 30 or 30s) or 'manual'.")
         return 1
     raw = os.path.abspath(settings.target)
     if os.path.islink(raw):
@@ -2091,6 +2298,7 @@ def run_job(settings: Settings) -> int:
 
         sleep_s, max_mbps, cool = effective_speeds(settings)
         throttle = Throttle(max_mbps)
+        control.configure_rest(settings.rest_every, settings.rest_for, settings.rest_manual)
         guard = DriveGuard(cool, settings.adapt and settings.mode == "refresh")
         journal = open(journal_path, "a", encoding="utf-8", newline="\n")
         totals = run_files(
@@ -2219,6 +2427,12 @@ def preflight_and_maybe_stop(
     times = "put creation and modified times back" if settings.preserve_times else "leave timestamps as the copy updates them"
     log.line(f"Times:      {times}", console=True)
     speed = [f"cap {max_mbps:g} MB/s" if max_mbps else "uncapped"]
+    if settings.rest_every:
+        if settings.rest_manual:
+            speed.append(f"pause (manual C/Enter) every {human_seconds(settings.rest_every)}")
+        else:
+            r_secs = 30.0 if settings.rest_for is None else settings.rest_for
+            speed.append(f"rest {human_seconds(r_secs)} every {human_seconds(settings.rest_every)}")
     if sleep_s:
         speed.append(f"{sleep_s:g}s between files")
     if settings.adapt and settings.mode == "refresh":
@@ -2578,7 +2792,7 @@ def run_files(
         now = time.monotonic()
         overall = min(total_bytes, done_bytes + current_done)
         session_done = max(0, overall - initial_done_bytes)
-        elapsed = max(now - started - paused_seconds, 0.001)
+        elapsed = max(now - started - paused_seconds - control.rested_seconds, 0.001)
         rate = session_done / elapsed
         remaining = max(0, total_bytes - overall)
         # The first tiny files make a nonsense ETA. Wait until the sample is real.
@@ -2632,6 +2846,26 @@ def run_files(
             except OSError:
                 pass
 
+    current_active = {"rel": "", "shown": 0}
+
+    def draw_rest_tick(left_s: float) -> None:
+        overall = min(total_bytes, done_bytes + current_active["shown"])
+        pct_now = (100.0 * overall / total_bytes) if total_bytes else 100.0
+        cols = shutil.get_terminal_size((80, 20)).columns
+        bar = format_bar(pct_now, 12 if cols >= 95 else 8)
+        label = current_active["rel"] or last_rel
+        log.progress(
+            f"{bar} {pct_now:5.1f}%  {human_bytes(overall)} / {human_bytes(total_bytes)}  "
+            f"resting {left_s:.0f}s (C to skip)  {label}"
+        )
+
+    def after_rest(_slept: float) -> None:
+        meter.reset_window()
+        throttle.next_time = time.monotonic()
+
+    control.on_rest_tick = draw_rest_tick
+    control.on_rest_done = after_rest
+
     for item in items:
         if item.rel in resumed_rels:
             done_bytes += item.size
@@ -2641,7 +2875,9 @@ def run_files(
         if control.pause_requested or control.pause_file_active():
             pause_started = time.monotonic()
             control.wait_if_paused()
-            paused_seconds += max(0.0, time.monotonic() - pause_started)
+            waited = max(0.0, time.monotonic() - pause_started)
+            paused_seconds += waited
+            control.bump_rest_timer(waited)
             meter.reset_window()
         else:
             control.wait_if_paused()
@@ -2677,6 +2913,8 @@ def run_files(
 
         budget += item.size
         last_rel = item.rel
+        current_active["rel"] = item.rel
+        current_active["shown"] = 0
         clock = {"n": 0, "passes": 1, "io": False, "seconds": 0.0}
 
         def on_bytes(n: int, _box=clock, _item=item) -> None:
@@ -2691,6 +2929,7 @@ def run_files(
                 meter.record(n)
             passes = max(1, int(_box["passes"]))
             shown = min(_item.size, _box["n"] // passes)
+            current_active["shown"] = shown
             draw(_item.rel, shown, _item.size, force_draw=op_changed)
 
         draw(item.rel, 0, item.size)
@@ -2784,9 +3023,19 @@ def run_files(
                 control.sleep_interruptible(min(1.0, left))
                 if control.quit_now or control.pause_requested:
                     break
-            paused_seconds += max(0.0, time.monotonic() - cool_started)
+            cooled = max(0.0, time.monotonic() - cool_started)
+            paused_seconds += cooled
+            control.bump_rest_timer(cooled)
             meter.reset_window()
             control.phase = "idle"
+        current_active["shown"] = 0
+        if outcome != "stop":
+            try:
+                control.rest_if_due(midfile=False)
+            except UserQuit:
+                totals["user_quit"] = True
+                totals["stopped_early"] = True
+                raise
         if sleep_s and outcome != "stop":
             control.sleep_interruptible(sleep_s)
         if control.quit_now:
@@ -2797,7 +3046,9 @@ def run_files(
     if items and not totals["stopped_early"]:
         draw(last_rel, 0, 0, force_draw=True)
     totals["io_bytes"] = meter.total_bytes
-    totals["elapsed_seconds"] = round(max(time.monotonic() - started - paused_seconds, 0.001), 3)
+    totals["elapsed_seconds"] = round(
+        max(time.monotonic() - started - paused_seconds - control.rested_seconds, 0.001), 3
+    )
     set_console_title("FileFresh - " + root)
     log.end_progress()
     return totals
@@ -2849,6 +3100,7 @@ def process_one(
     path = item.path
     rel = item.rel
     started = time.monotonic()
+    rest_started_at = control.rested_seconds
     meta: Meta | None = None
     try:
         if not io_exists(path):
@@ -2896,7 +3148,7 @@ def process_one(
     clock["passes"] = expected_passes
 
     def _file_rate() -> str:
-        dt = time.monotonic() - started
+        dt = max(0.0, (time.monotonic() - started) - (control.rested_seconds - rest_started_at))
         if clock["n"] <= 0 or dt < 0.005:
             return ""
         return f"  {human_rate(clock['n'] / dt):>12}"
@@ -3058,7 +3310,7 @@ def process_one(
         return outcome
     finally:
         clock["io"] = did_io
-        clock["seconds"] = time.monotonic() - started
+        clock["seconds"] = max(0.0, (time.monotonic() - started) - (control.rested_seconds - rest_started_at))
         if touched["v"] and meta is not None and io_exists(path):
             try:
                 restore_meta(path, meta, times=preserve)
@@ -3125,6 +3377,16 @@ def build_parser() -> argparse.ArgumentParser:
             help="Speed cap in MB/s for any media (pass 0 for uncapped, including on flash)",
         )
         command.add_argument("--cool-down", type=float, default=None, help="Pause, in seconds, when the drive stalls")
+        command.add_argument(
+            "--rest-every",
+            default=None,
+            help="Automatically rest after this much active I/O time (e.g. 120, 2m, 1.5m)",
+        )
+        command.add_argument(
+            "--rest-for",
+            default=None,
+            help="Duration of each scheduled rest (e.g. 30, 30s, 1m, or 'manual' to wait for C/Enter; default: 30s)",
+        )
         command.add_argument("--no-adapt", action="store_true", help="Do not add a pause when the drive slows down")
         command.add_argument("--max-gb", type=float, default=None, help="Stop after about this many gigabytes (a trial)")
         command.add_argument("--max-files", type=int, default=None, help="Stop after this many files")
@@ -3186,6 +3448,14 @@ def settings_from_args(args, mode: str) -> Settings:
         priority = "normal"
     if getattr(args, "background", False):
         priority = "background"
+    try:
+        rest_every = parse_duration(getattr(args, "rest_every", None))
+    except ValueError:
+        raise SystemExit("Invalid --rest-every value. Use seconds or s/m/h suffixes (for example: 120 or 2m).")
+    try:
+        rest_for, rest_manual = parse_rest_for(getattr(args, "rest_for", None))
+    except ValueError:
+        raise SystemExit("Invalid --rest-for value. Use a positive duration (for example: 30 or 30s) or 'manual'.")
     return Settings(
         target=args.path,
         mode=mode,
@@ -3200,6 +3470,9 @@ def settings_from_args(args, mode: str) -> Settings:
         sleep=args.sleep,
         max_mbps=args.max_mbps,
         cool_down=args.cool_down,
+        rest_every=rest_every,
+        rest_for=rest_for,
+        rest_manual=rest_manual,
         adapt=not args.no_adapt,
         max_gb=args.max_gb,
         max_files=args.max_files,
@@ -3282,6 +3555,16 @@ def interactive() -> int:
             break
         except ValueError:
             print("Enter a positive number in MB/s, 0 (or 'none') for uncapped, or press Enter for the default.")
+    while True:
+        try:
+            raw_rest = input("Periodic rest, e.g. 2m or 2m/30s (Enter for none): ")
+        except EOFError:
+            return 1
+        try:
+            rest_every, rest_for, rest_manual = parse_interactive_rest(raw_rest)
+            break
+        except ValueError:
+            print("Enter an active interval like 2m or 2m/30s (or 2m/manual), or press Enter for none.")
     try:
         cap = input("Trial limit in GB, or Enter for the whole folder: ").strip()
     except EOFError:
@@ -3299,6 +3582,9 @@ def interactive() -> int:
         media=media,
         rewrite=rewrite,
         max_mbps=max_mbps,
+        rest_every=rest_every,
+        rest_for=rest_for,
+        rest_manual=rest_manual,
         max_gb=max_gb,
         yes=False,
         priority="low",
@@ -3484,6 +3770,14 @@ def _test_pure() -> None:
     _expect(parse_speed_cap("") is None, "empty speed cap keeps preset default")
     _expect(parse_speed_cap("0") == 0.0 and parse_speed_cap("uncapped") == 0.0, "0 or uncapped disables cap")
     _expect(parse_speed_cap("75") == 75.0 and parse_speed_cap("50 MB/s") == 50.0, "numeric speed cap")
+    _expect(parse_duration("") is None and parse_duration("0") is None and parse_duration("off") is None, "off duration")
+    _expect(parse_duration("120") == 120.0 and parse_duration("2m") == 120.0, "2m duration")
+    _expect(parse_duration("30s") == 30.0 and parse_duration("0.5h") == 1800.0, "s/h durations")
+    _expect(parse_rest_for("45s") == (45.0, False) and parse_rest_for("manual") == (None, True), "rest_for parsing")
+    _expect(parse_interactive_rest("") == (None, None, False), "empty interactive rest")
+    _expect(parse_interactive_rest("2m") == (120.0, 30.0, False), "default 30s interactive rest")
+    _expect(parse_interactive_rest("2m/45s") == (120.0, 45.0, False), "custom interactive rest")
+    _expect(parse_interactive_rest("2m/manual") == (120.0, None, True), "manual interactive rest")
     _expect(effective_speeds(Settings(target=".", media="hdd", max_mbps=60.0))[1] == 60.0, "custom hdd cap")
     _expect(effective_speeds(Settings(target=".", media="ssd", max_mbps=200.0))[1] == 200.0, "custom ssd cap")
     _expect(effective_speeds(Settings(target=".", media="flash", max_mbps=None))[1] == 40.0, "default flash cap")
@@ -3582,6 +3876,49 @@ def _test_pause() -> None:
         control.wait_if_paused()
         _expect(time.monotonic() - started >= 0.3, "pause waited for the file to disappear")
         _expect(not control.paused, "pause cleared")
+
+        # Periodic rest timer: never triggers during replace/post-swap, rests when due, and supports C-to-skip.
+        rest_ctrl = Control(None, keys=False)
+        ticks: list[float] = []
+        done_calls: list[float] = []
+        rest_ctrl.on_rest_tick = ticks.append
+        rest_ctrl.on_rest_done = done_calls.append
+        rest_ctrl.configure_rest(0.05, 0.2, False)
+        time.sleep(0.06)
+        rest_ctrl.allow_midfile_rest = False
+        _expect(rest_ctrl.rest_if_due(midfile=True) == 0.0, "no midfile rest after swap starts")
+        rest_ctrl.allow_midfile_rest = True
+        rest_ctrl.phase = "replace"
+        _expect(rest_ctrl.rest_if_due(midfile=False) == 0.0, "no rest during replace phase")
+        rest_ctrl.phase = "read"
+        flushed = {"ok": False}
+        slept = rest_ctrl.rest_if_due(midfile=True, flush_fn=lambda: flushed.__setitem__("ok", True))
+        _expect(flushed["ok"] and slept >= 0.15, f"scheduled rest slept {slept:.3f}s")
+        _expect(bool(ticks) and len(done_calls) == 1 and rest_ctrl.rested_seconds >= 0.15, "rest callbacks recorded")
+
+        # Early skip via continue_now.
+        rest_ctrl.configure_rest(0.01, 5.0, False)
+        time.sleep(0.02)
+        threading.Thread(target=lambda: (time.sleep(0.1), setattr(rest_ctrl, "continue_now", True)), daemon=True).start()
+        skip_started = time.monotonic()
+        rest_ctrl.rest_if_due(midfile=False)
+        _expect(time.monotonic() - skip_started < 1.5, "C-to-skip ended scheduled rest early")
+
+        # End-to-end run_job validation and periodic rest execution.
+        arch = os.path.join(folder, "arch")
+        st_dir = os.path.join(folder, "state")
+        _write(os.path.join(arch, "f1.bin"), b"A" * 2048)
+        _write(os.path.join(arch, "f2.bin"), b"B" * 2048)
+        _expect(run_job(_quiet(target=arch, state_dir=st_dir, rest_for=10.0)) == 1, "--rest-for without --rest-every refused")
+        run_started = time.monotonic()
+        _expect(
+            run_job(_quiet(target=arch, state_dir=st_dir, rest_every=0.01, rest_for=0.18)) == 0,
+            "scheduled rest job succeeded",
+        )
+        wall = time.monotonic() - run_started
+        _expect(wall >= 0.15, f"expected scheduled rest delay, wall={wall:.3f}s")
+        saved = json.load(open(os.path.join(st_dir, "job.json"), "r", encoding="utf-8"))
+        _expect(saved["totals"]["elapsed_seconds"] < wall, "rest time excluded from active elapsed_seconds")
     finally:
         shutil.rmtree(folder, ignore_errors=True)
     print("  ok")
