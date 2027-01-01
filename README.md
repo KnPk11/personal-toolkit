@@ -2,6 +2,19 @@
 
 A curated collection of practical Windows, storage, media archival, and system administration utilities—migrated and refined incrementally from personal ad-hoc scripts.
 
+## Find a tool
+
+| I want to… | Tool |
+| --- | --- |
+| Verify archived files or refresh files on a Windows HDD | [disk-refresh](backup-and-drift/disk-refresh/) **(experimental)** |
+| Compare a live folder with a backup before syncing | [Directory drift report](backup-and-drift/directory_drift_sync.py) |
+| Check for changed, moved or renamed files using hashes | [File integrity checker](backup-and-drift/file_integrity.py) |
+| Locate duplicate files | [Duplicate finder](backup-and-drift/find_duplicates.py) |
+| Generate playlists from music tags | [Playlist generator](music-library-toolkit/generate_playlists.py) |
+| Bundle saved web pages and their assets for offline use | [HTML bundler](web-and-media-archival/combine_html.py) |
+
+> **Before using disk-refresh**, try it on disposable files. Use `verify` to check files without rewriting them. Refresh mode replaces files, so keep a separate, verified backup.
+
 ## Repository Structure
 
 ```text
