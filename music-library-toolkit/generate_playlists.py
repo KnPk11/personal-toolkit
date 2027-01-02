@@ -20,50 +20,64 @@ import re
 INPUT_JSON = r"full_library_backup.json"
 PLAYLIST_OUTPUT_DIR = r"Generated_Playlists"
 
+# Include "mood" here if it also contains genre labels.
+STYLE_FIELDS = ("genre",)
+
 # --- 1. GENRE GROUPINGS (The "Fuzzy" Logic) ---
 # Define your "Meta-Genres" here.
-# The script checks if ANY of these keywords appear in the track's genre tag.
+# The script checks if ANY of these keywords appear in the configured style fields.
 GENRE_GROUPS = {
     "Techno_All": [
         "techno", "minimal", "detroit", "dub", "acid", "peak time", "raw", "hypnotic"
     ],
     "House_All": [
-        "house", "deep", "tech", "disco", "funky", "soulful", "lo-fi", "garage"
+        "house", "deep", "tech house", "disco", "funky", "soulful", "lo-fi", "garage"
     ],
     "Chillout_Lounge": [
-        "ambient", "downtempo", "chill", "lounge", "trip hop", "balearic"
+        "ambient", "downtempo", "chill", "chillout", "chillwave", "chillstep", "lounge", "trip hop", "balearic"
     ],
     "Bass_Music": [
-        "drum & bass", "dnb", "dubstep", "jungle", "breakbeat", "breaks"
+        "drum & bass", "drum and bass", "dnb", "dubstep", "jungle", "breakbeat", "breaks"
     ]
 }
 
 # --- 2. HELPER FUNCTIONS ---
 def normalize_string(text):
-    """
-    Converts text to lowercase and removes special characters for better matching.
-    Example: "Drum & Bass" -> "drum bass"
-    """
-    if not text: return ""
-    # Lowercase and replace non-alphanumeric chars with spaces
-    clean = re.sub(r'[^a-z0-9]', ' ', str(text).lower())
-    return clean
+    """Compare whole words, including styles written with punctuation."""
+    return " ".join(re.findall(r"[^\W_]+", str(text or "").casefold()))
+
+
+def labels(value):
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            yield from labels(item)
+    elif value:
+        for item in re.split(r"[;,/]", str(value)):
+            if item.strip():
+                yield normalize_string(item)
+
+
+def has_style(track, *keywords):
+    styles = [f" {style} " for key in STYLE_FIELDS
+              for style in labels(track.get(key))]
+    return any(f" {normalize_string(word)} " in style
+               for word in keywords for style in styles)
+
 
 def match_genre(track, group_name):
-    """
-    Returns True if the track's genre matches the defined Group.
-    """
     if group_name not in GENRE_GROUPS:
         print(f"Warning: Group '{group_name}' not defined in GENRE_GROUPS")
         return False
+    return has_style(track, *GENRE_GROUPS[group_name])
 
-    track_genre_clean = normalize_string(track.get('genre', ''))
 
-    # Check if any keyword from the group exists inside the track's genre string
-    for keyword in GENRE_GROUPS[group_name]:
-        if keyword in track_genre_clean:
-            return True
-    return False
+def has_context(track, name):
+    """Preserve explicit set labels in older exports without requiring comments."""
+    return has_style(track, name) or any(
+        normalize_string(name) in labels(track.get(key))
+        for key in ("virtual_playlists", "comment")
+    )
+
 
 # --- 3. RECIPES ---
 RECIPES = [
@@ -72,7 +86,7 @@ RECIPES = [
         "filter": lambda f: (
             match_genre(f, "Techno_All")
             and f.get('rating_stars', 0) >= 4
-            and "Peak Time" in f.get('virtual_playlists', [])
+            and has_context(f, "Peak Time")
         )
     },
     {
@@ -83,7 +97,7 @@ RECIPES = [
         "name": "03_Warmup_Set_Mixed_Genres.m3u8",
         "filter": lambda f: (
             (match_genre(f, "House_All") or match_genre(f, "Chillout_Lounge"))
-            and "Warm Up" in f.get('virtual_playlists', [])
+            and has_context(f, "Warm Up")
         )
     },
     {

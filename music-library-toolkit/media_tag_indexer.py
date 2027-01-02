@@ -50,7 +50,7 @@ def get_tag_text(audio, frame_id):
     """Helper to safely extract text from a specific standard ID3 frame."""
     if frame_id in audio:
         text_list = [str(x) for x in audio[frame_id].text]
-        return ", ".join(text_list)
+        return "; ".join(audio[frame_id].genres) if frame_id == "TCON" else ", ".join(text_list)
     return None
 
 def get_mood(audio):
@@ -61,14 +61,14 @@ def get_mood(audio):
     """
     # 1. Check Standard TMOO
     if 'TMOO' in audio:
-        return ", ".join([str(x) for x in audio['TMOO'].text])
+        return "; ".join(str(x) for x in audio['TMOO'].text)
 
     # 2. Check TXXX frames (User Defined Text)
     # We loop through all tags to find a TXXX frame where desc is 'mood'
     for frame in audio.values():
         # Check if it is a TXXX frame and the description matches 'mood' (case-insensitive)
         if isinstance(frame, TXXX) and frame.desc.lower() == 'mood':
-            return ", ".join([str(x) for x in frame.text])
+            return "; ".join(str(x) for x in frame.text)
 
     return None
 
@@ -83,10 +83,13 @@ def get_star_rating(audio):
     if not popm_frames:
         return 0, 0
 
-    rating_value = popm_frames[0].rating
+    preferred = next((f for f in popm_frames
+                      if f.email == "Windows Media Player 9 Series"), popm_frames[0])
+    rating_value = preferred.rating
 
     if rating_value >= 248: return 5, rating_value
-    if rating_value >= 196: return 4, rating_value
+    if rating_value >= 192:  # Accept both 192 and 196 for four stars.
+        return 4, rating_value
     if rating_value >= 128: return 3, rating_value
     if rating_value >= 64:  return 2, rating_value
     if rating_value >= 1:   return 1, rating_value
